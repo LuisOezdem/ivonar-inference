@@ -1,0 +1,25 @@
+[package]
+name = "ivonar-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+sha2.workspace = true
+clap.workspace = true
+ivonar-model = { path = "../ivonar-model" }
+ivonar-engine = { path = "../ivonar-engine" }
+ivonar-cuda = { path = "../ivonar-cuda" }
+ivonar-cpu = { path = "../ivonar-cpu" }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+tokio-stream = "0.1"
+ureq = { version = "2", default-features = false, features = ["tls"] }
+getrandom = "0.3"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

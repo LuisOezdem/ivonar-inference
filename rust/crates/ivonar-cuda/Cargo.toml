@@ -1,0 +1,17 @@
+[package]
+name = "ivonar-cuda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[dependencies]
+anyhow.workspace = true
+half.workspace = true
+ivonar-model = { path = "../ivonar-model" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+serde_json.workspace = true

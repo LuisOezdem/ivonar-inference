@@ -11,7 +11,6 @@ models/
   ivonar-mini/
     packed_inference_checkpoint.pt
     tokenizer.json
-    attribution_bundle.md
 ```
 
 It appears once the checkpoint and `tokenizer.json` are complete. With several

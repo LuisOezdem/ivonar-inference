@@ -1,0 +1,134 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CUDA_VERSION: "12.4.1"
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            cuda: true
+            cuda_packages: '["nvcc", "cudart-dev"]'
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+            cuda: false
+          - target: aarch64-apple-darwin
+            os: macos-14
+            cuda: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
+            cuda: true
+            cuda_packages: '["nvcc", "cudart"]'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          key: ${{ matrix.target }}
+
+      - name: Install the CUDA toolkit
+        if: matrix.cuda
+        id: cuda
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: ${{ env.CUDA_VERSION }}
+          method: network
+          sub-packages: ${{ matrix.cuda_packages }}
+
+      - name: Set up MSVC for nvcc
+        if: matrix.cuda && runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Point the CUDA build at nvcc
+        if: matrix.cuda
+        shell: bash
+        run: |
+          NVCC="$(command -v nvcc || true)"
+          if [ -z "$NVCC" ]; then
+            NVCC="${{ steps.cuda.outputs.CUDA_PATH }}/bin/nvcc"
+          fi
+          "$NVCC" --version
+          echo "IVONAR_NVCC=$NVCC" >> "$GITHUB_ENV"
+
+      - name: Build
+        working-directory: rust
+        shell: bash
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Check that PTX was embedded
+        if: matrix.cuda
+        working-directory: rust
+        shell: bash
+        run: |
+          TABLE="$(find target/${{ matrix.target }}/release/build -path '*ivonar-cuda-*/out/kernels.rs' | head -n 1)"
+          test -n "$TABLE"
+          grep -q "ptx: include_str" "$TABLE"
+
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p package
+          cp rust/target/${{ matrix.target }}/release/ivonar package/
+          cp LICENSE package/
+          tar czf ivonar-${{ matrix.target }}.tar.gz -C package ivonar LICENSE
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force package | Out-Null
+          Copy-Item rust/target/${{ matrix.target }}/release/ivonar.exe package/
+          Copy-Item LICENSE package/
+          Compress-Archive -Path package/ivonar.exe, package/LICENSE -DestinationPath ivonar-${{ matrix.target }}.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ivonar-${{ matrix.target }}
+          path: ivonar-${{ matrix.target }}.*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: Write checksums
+        working-directory: assets
+        run: |
+          sha256sum ivonar-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
+          fi
+          gh release upload "$TAG" assets/* --repo "$GITHUB_REPOSITORY" --clobber

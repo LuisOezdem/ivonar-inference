@@ -1,0 +1,17 @@
+[package]
+name = "ivonar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ivonar"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+ivonar-model = { path = "../ivonar-model" }
+ivonar-cpu = { path = "../ivonar-cpu" }
+ivonar-server = { path = "../ivonar-server" }

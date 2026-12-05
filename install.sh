@@ -1,32 +1,102 @@
 #!/bin/sh
 set -eu
 
-PACKAGE=${IVONAR_PACKAGE:-https://github.com/LuisOezdem/ivonar-inference/archive/refs/heads/main.tar.gz}
-TORCH_BACKEND=${IVONAR_TORCH_BACKEND:-auto}
+REPO=${IVONAR_REPO:-LuisOezdem/ivonar-inference}
+VERSION=${IVONAR_VERSION:-latest}
+INSTALL_DIR=${IVONAR_INSTALL_DIR:-"$HOME/.ivonar/bin"}
 
-if ! command -v uv >/dev/null 2>&1; then
-    echo "Installing uv, which provides Python for Ivonar"
-    curl -LsSf https://astral.sh/uv/install.sh | sh
-    if [ -f "$HOME/.local/bin/env" ]; then
-        . "$HOME/.local/bin/env"
-    fi
-    PATH="$HOME/.local/bin:$PATH"
-fi
-
-echo "Installing Ivonar"
-if ! uv tool install --force --python 3.12 --torch-backend "$TORCH_BACKEND" "ivonar-inference @ $PACKAGE"; then
-    echo "Installing Ivonar failed. If uv is more than a year old, run 'uv self update' and try again." >&2
+fail() {
+    echo "ivonar install: $*" >&2
     exit 1
-fi
+}
 
-BIN="$(uv tool dir --bin)"
+os=$(uname -s)
+arch=$(uname -m)
+case "$os/$arch" in
+    Linux/x86_64 | Linux/amd64) target=x86_64-unknown-linux-gnu ;;
+    Linux/aarch64 | Linux/arm64) target=aarch64-unknown-linux-gnu ;;
+    Darwin/arm64 | Darwin/aarch64) target=aarch64-apple-darwin ;;
+    Darwin/x86_64)
+        if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = "1" ]; then
+            target=aarch64-apple-darwin
+        else
+            fail "Intel Macs have no prebuilt binary; build from source with cargo build --release in ./rust"
+        fi
+        ;;
+    *) fail "no prebuilt binary for $os $arch" ;;
+esac
+
+if [ "$VERSION" = "latest" ]; then
+    base="https://github.com/$REPO/releases/latest/download"
+else
+    base="https://github.com/$REPO/releases/download/$VERSION"
+fi
+asset="ivonar-$target.tar.gz"
+
+fetch() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --retry 3 -o "$2" "$1"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O "$2" "$1"
+    else
+        fail "curl or wget is required"
+    fi
+}
+
+sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d ' ' -f 1
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | cut -d ' ' -f 1
+    else
+        fail "sha256sum or shasum is required"
+    fi
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT INT TERM
+
+echo "Downloading $asset"
+fetch "$base/$asset" "$tmp/$asset" || fail "download of $base/$asset failed"
+fetch "$base/SHA256SUMS.txt" "$tmp/SHA256SUMS.txt" || fail "download of the checksums failed"
+
+expected=$(awk -v name="$asset" '{ file = $2; sub(/^\*/, "", file); if (file == name) print $1 }' "$tmp/SHA256SUMS.txt")
+[ -n "$expected" ] || fail "$asset is not listed in SHA256SUMS.txt"
+actual=$(sha256 "$tmp/$asset")
+[ "$expected" = "$actual" ] || fail "checksum mismatch for $asset (expected $expected, got $actual)"
+echo "Checksum verified"
+
+tar xzf "$tmp/$asset" -C "$tmp"
+mkdir -p "$INSTALL_DIR"
+mv -f "$tmp/ivonar" "$INSTALL_DIR/ivonar"
+chmod +x "$INSTALL_DIR/ivonar"
+if [ "$os" = "Darwin" ]; then
+    xattr -d com.apple.quarantine "$INSTALL_DIR/ivonar" 2>/dev/null || true
+fi
+echo "Installed $INSTALL_DIR/ivonar"
+
 case ":$PATH:" in
-    *":$BIN:"*) ;;
-    *) uv tool update-shell >/dev/null 2>&1 || true ;;
+    *":$INSTALL_DIR:"*) ;;
+    *)
+        case "${SHELL:-}" in
+            */zsh) profile="$HOME/.zshrc" ;;
+            */bash) profile="$HOME/.bashrc" ;;
+            */fish) profile="$HOME/.config/fish/config.fish" ;;
+            *) profile="$HOME/.profile" ;;
+        esac
+        echo
+        echo "To run ivonar from any shell, add it to your PATH:"
+        if [ "${profile##*.}" = "fish" ]; then
+            echo "    echo 'fish_add_path $INSTALL_DIR' >> $profile"
+        else
+            echo "    echo 'export PATH=\"$INSTALL_DIR:\$PATH\"' >> $profile"
+        fi
+        echo
+        ;;
 esac
 
 echo "Downloading Ivonar Mini (about 550 MB)"
-"$BIN/ivonar" pull || echo "The download did not finish; the chat page offers it again."
+"$INSTALL_DIR/ivonar" pull || echo "The download did not finish; run 'ivonar pull' again later."
 
 echo "Starting Ivonar; next time run: ivonar serve"
-exec "$BIN/ivonar" serve "$@"
+exec "$INSTALL_DIR/ivonar" serve "$@"
