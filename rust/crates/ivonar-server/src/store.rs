@@ -147,7 +147,9 @@ impl ChatStore {
             let path = entry?.path();
             if path.extension().map(|ext| ext == "json").unwrap_or(false) && path.is_file() {
                 let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                chats.push(self.read(&stem)?);
+                if let Ok(chat) = self.read(&stem) {
+                    chats.push(chat);
+                }
             }
         }
         chats.sort_by(|a, b| b.updated.partial_cmp(&a.updated).unwrap_or(std::cmp::Ordering::Equal));

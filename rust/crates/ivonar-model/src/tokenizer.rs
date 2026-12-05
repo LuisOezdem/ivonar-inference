@@ -85,11 +85,11 @@ pub fn render_reasoning(text: &str) -> String {
     while let Some(start) = rest.find('<') {
         out.push_str(&rest[..start]);
         let tail = &rest[start..];
-        let lower: String = tail.chars().take(8).collect::<String>().to_lowercase();
-        if lower.starts_with("<think>") {
+        let bytes = tail.as_bytes();
+        if bytes.get(..7).is_some_and(|head| head.eq_ignore_ascii_case(b"<think>")) {
             out.push_str(THINK_OPEN);
             rest = &tail[7..];
-        } else if lower.starts_with("</think>") {
+        } else if bytes.get(..8).is_some_and(|head| head.eq_ignore_ascii_case(b"</think>")) {
             out.push_str(THINK_CLOSE);
             rest = &tail[8..];
         } else {

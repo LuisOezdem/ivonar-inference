@@ -41,24 +41,46 @@ try {
     Expand-Archive -Path $Archive -DestinationPath $Unpacked -Force
     New-Item -ItemType Directory -Force $InstallDir | Out-Null
     $Exe = Join-Path $InstallDir 'ivonar.exe'
-    Copy-Item -Force (Join-Path $Unpacked 'ivonar.exe') $Exe
+    Get-ChildItem -Path $InstallDir -Filter 'ivonar.old-*.exe' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    try {
+        Copy-Item -Force (Join-Path $Unpacked 'ivonar.exe') $Exe
+    } catch {
+        $Stale = Join-Path $InstallDir ("ivonar.old-" + [Guid]::NewGuid().ToString('N') + ".exe")
+        Rename-Item -Path $Exe -NewName (Split-Path $Stale -Leaf)
+        Copy-Item -Force (Join-Path $Unpacked 'ivonar.exe') $Exe
+        Write-Host 'Ivonar is still running; the new version starts the next time you run it.'
+    }
     Write-Host "Installed $Exe"
 } finally {
     Remove-Item -Recurse -Force $Temp -ErrorAction SilentlyContinue
 }
 
+function Invoke-Quietly {
+    param([string]$Program, [string[]]$Arguments)
+    $Previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $Output = (& $Program @Arguments 2>&1 | ForEach-Object { "$_" }) -join "`n"
+        return @{ Ok = ($LASTEXITCODE -eq 0); Text = $Output }
+    } catch {
+        return @{ Ok = $false; Text = '' }
+    } finally {
+        $ErrorActionPreference = $Previous
+    }
+}
+
 if (Get-Command uv -ErrorAction SilentlyContinue) {
-    $Tools = (& uv tool list 2>$null) -join "`n"
-    if ($Tools -match 'ivonar-inference') {
-        & uv tool uninstall ivonar-inference 2>$null | Out-Null
+    $Listed = Invoke-Quietly 'uv' @('tool', 'list')
+    if ($Listed.Text -match 'ivonar-inference') {
+        $null = Invoke-Quietly 'uv' @('tool', 'uninstall', 'ivonar-inference')
         Write-Host 'Removed the old Python version of Ivonar (uv)'
     }
 }
 foreach ($Python in @('py', 'python', 'python3')) {
     if (Get-Command $Python -ErrorAction SilentlyContinue) {
-        & $Python -m pip show ivonar-inference 2>$null | Out-Null
-        if ($LASTEXITCODE -eq 0) {
-            & $Python -m pip uninstall -y ivonar-inference 2>$null | Out-Null
+        $Shown = Invoke-Quietly $Python @('-m', 'pip', 'show', 'ivonar-inference')
+        if ($Shown.Ok -and $Shown.Text -match 'ivonar-inference') {
+            $null = Invoke-Quietly $Python @('-m', 'pip', 'uninstall', '-y', 'ivonar-inference')
             Write-Host "Removed the old Python version of Ivonar ($Python)"
         }
     }

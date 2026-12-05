@@ -217,7 +217,8 @@ fn physical_cores() -> Option<usize> {
 #[cfg(target_os = "windows")]
 fn performance_cores(classes: &[u8]) -> Option<usize> {
     let best = *classes.iter().max()?;
-    Some(classes.iter().filter(|class| **class == best).count())
+    let fast = classes.iter().filter(|class| **class == best).count();
+    Some(if fast < 4 || fast * 2 < classes.len() { classes.len() } else { fast })
 }
 
 #[cfg(target_os = "linux")]
@@ -241,7 +242,7 @@ fn physical_cores() -> Option<usize> {
     use std::collections::HashSet;
     let read = |path: String| std::fs::read_to_string(path).ok();
     let online = read("/sys/devices/system/cpu/online".into()).map(|t| cpu_list(&t)).unwrap_or_default();
-    let performance = read("/sys/devices/cpu_core/cpus".into()).map(|t| cpu_list(&t)).filter(|cpus| !cpus.is_empty());
+    let performance = read("/sys/devices/cpu_core/cpus".into()).map(|t| cpu_list(&t)).filter(|cpus| cpus.len() >= 8 && (online.is_empty() || cpus.len() * 2 >= online.len()));
     let candidates: Vec<usize> = match &performance {
         Some(cpus) => cpus.iter().copied().filter(|cpu| online.is_empty() || online.contains(cpu)).collect(),
         None => online,
@@ -300,7 +301,12 @@ fn physical_cores() -> Option<usize> {
             None
         }
     };
-    query(b"hw.perflevel0.physicalcpu\0").or_else(|| query(b"hw.physicalcpu\0"))
+    let all = query(b"hw.physicalcpu\0");
+    match (query(b"hw.perflevel0.physicalcpu\0"), all) {
+        (Some(fast), Some(all)) if fast >= 4 && fast * 2 >= all => Some(fast),
+        (Some(fast), None) => Some(fast),
+        (_, all) => all,
+    }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]

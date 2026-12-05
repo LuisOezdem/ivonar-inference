@@ -54,7 +54,8 @@ sha256() {
 }
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT INT TERM
+trap 'rm -rf "$tmp"' EXIT
+trap 'rm -rf "$tmp"; exit 130' INT TERM
 
 echo "Downloading $asset"
 fetch "$base/$asset" "$tmp/$asset" || fail "download of $base/$asset failed"
@@ -80,21 +81,21 @@ if command -v uv >/dev/null 2>&1; then
 fi
 for python in python3 python; do
     if command -v "$python" >/dev/null 2>&1 && "$python" -m pip show ivonar-inference >/dev/null 2>&1; then
-        "$python" -m pip uninstall -y ivonar-inference >/dev/null 2>&1             || "$python" -m pip uninstall -y --break-system-packages ivonar-inference >/dev/null 2>&1
+        "$python" -m pip uninstall -y ivonar-inference >/dev/null 2>&1             || "$python" -m pip uninstall -y --break-system-packages ivonar-inference >/dev/null 2>&1 || true
         echo "Removed the old Python version of Ivonar ($python)"
     fi
 done
 
 case "${SHELL:-}" in
     */zsh) profile="$HOME/.zshrc" ;;
-    */bash) profile="$HOME/.bashrc" ;;
+    */bash) if [ "$os" = "Darwin" ]; then profile="$HOME/.bash_profile"; else profile="$HOME/.bashrc"; fi ;;
     */fish) profile="$HOME/.config/fish/config.fish" ;;
     *) profile="$HOME/.profile" ;;
 esac
 if ! grep -qs "$INSTALL_DIR" "$profile"; then
     mkdir -p "$(dirname "$profile")"
     if [ "${profile##*.}" = "fish" ]; then
-        echo "fish_add_path --prepend $INSTALL_DIR" >> "$profile"
+        echo "fish_add_path --prepend \"$INSTALL_DIR\"" >> "$profile"
     else
         echo "export PATH=\"$INSTALL_DIR:\$PATH\"" >> "$profile"
     fi
@@ -107,4 +108,5 @@ echo "Downloading Ivonar Mini (about 550 MB)"
 "$INSTALL_DIR/ivonar" pull || echo "The download did not finish; run 'ivonar pull' again later."
 
 echo "Starting Ivonar; next time run: ivonar serve"
+rm -rf "$tmp"
 exec "$INSTALL_DIR/ivonar" serve "$@"

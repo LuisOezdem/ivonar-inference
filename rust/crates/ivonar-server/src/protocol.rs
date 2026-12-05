@@ -83,9 +83,9 @@ pub fn checked_settings(numbers: &Numbers, defaults: &Settings) -> Result<Settin
     }
     Ok(Settings {
         max_tokens: max_tokens as usize,
-        temperature: temperature as f32,
+        temperature: temperature.max(1e-3) as f32,
         top_k: top_k as usize,
-        repetition_penalty: repetition_penalty as f32,
+        repetition_penalty: repetition_penalty.max(0.1) as f32,
         stop,
         no_repeat_ngram_size: ngram as usize,
     })

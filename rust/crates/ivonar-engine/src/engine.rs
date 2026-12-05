@@ -177,6 +177,9 @@ impl Engine {
             let newest = last_user_index(&kept);
             let droppable: Vec<usize> = (0..newest).filter(|i| kept[*i].role != "system").collect();
             if droppable.is_empty() {
+                if prompt_tokens < self.context_tokens {
+                    return Ok((kept, prompt, prompt_tokens, dropped));
+                }
                 bail!(
                     "the last message alone needs {prompt_tokens} tokens, which leaves no room for {} answer tokens in a {}-token context",
                     settings.max_tokens,

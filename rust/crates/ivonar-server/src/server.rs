@@ -10,7 +10,8 @@ use crate::tooling::{self, ToolCall, ToolConfig, Toolbox, VisibleText};
 use crate::validate::{self, loc, Errors};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as UrlPath, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderValue, Method, Request, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
@@ -121,7 +122,11 @@ pub fn create_app(config: AppConfig) -> Router {
             .route("/api/chats/{chat_id}/messages", post(send_message))
             .route("/api/chats/{chat_id}/regenerate", post(regenerate));
     }
-    router.fallback(not_found).method_not_allowed_fallback(method_not_allowed).with_state(app)
+    router
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
+        .layer(axum::middleware::from_fn(same_origin))
+        .with_state(app)
 }
 
 async fn not_found() -> Response {
@@ -264,6 +269,27 @@ impl App {
     fn chat_or_404(&self, chat_id: &str) -> Result<crate::store::Chat, ApiError> {
         self.store().get(chat_id).map_err(|error| if is_unknown(&error) { ApiError::new(404, "unknown chat") } else { ApiError::new(500, failure_text(&error)) })
     }
+}
+
+fn host_of(value: &str) -> &str {
+    let rest = value.split("://").nth(1).unwrap_or(value);
+    rest.split('/').next().unwrap_or(rest)
+}
+
+async fn same_origin(request: Request<Body>, next: Next) -> Response {
+    let changes = !matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+    if changes {
+        let headers = request.headers();
+        let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+        if let Some(origin) = origin {
+            let allowed = host.is_some_and(|host| host_of(origin).eq_ignore_ascii_case(host));
+            if !allowed {
+                return ApiError::new(403, "requests from other websites are not accepted").into_response();
+            }
+        }
+    }
+    next.run(request).await
 }
 
 fn parse_body(body: &Bytes, optional: bool) -> Result<Option<Value>, ApiError> {
@@ -487,10 +513,13 @@ async fn chat_completions(State(app): State<Shared>, body: Bytes) -> Reply {
         std::thread::spawn(move || stream_chunks(current, tx, request_id, model_id, messages, settings, toolbox));
         return Ok(event_stream(rx));
     }
+    let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _hangup = Hangup(gone.clone());
     let payload = blocking(move || -> Result<Value, ApiError> {
+        let alive = || !gone.load(std::sync::atomic::Ordering::Relaxed);
         match &toolbox {
             None => {
-                let result = current.stream(&messages, &settings, true, &mut |_| true).map_err(|error| ApiError::new(500, failure_text(&error)))?;
+                let result = current.stream(&messages, &settings, true, &mut |_| alive()).map_err(|error| ApiError::new(500, failure_text(&error)))?;
                 Ok(completion_payload(&request_id, &model_id, &result, None, &[]))
             }
             Some(toolbox) => {
@@ -498,7 +527,7 @@ async fn chat_completions(State(app): State<Shared>, body: Bytes) -> Reply {
                 let run = current
                     .run(&messages, &settings, Some(toolbox), &mut |event| {
                         visible_delta(&event, &mut visible, toolbox);
-                        true
+                        alive()
                     })
                     .map_err(|error| ApiError::new(500, failure_text(&error)))?;
                 visible.next_round();
@@ -509,6 +538,14 @@ async fn chat_completions(State(app): State<Shared>, body: Bytes) -> Reply {
     })
     .await??;
     ok(payload)
+}
+
+struct Hangup(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Hangup {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 fn stream_chunks(current: Arc<dyn Backend>, tx: UnboundedSender<String>, request_id: String, model_id: String, messages: Vec<ChatMessage>, settings: Settings, toolbox: Option<Toolbox>) {

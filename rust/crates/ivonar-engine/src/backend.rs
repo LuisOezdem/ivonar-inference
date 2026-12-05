@@ -25,6 +25,26 @@ impl Session {
             Session::Cuda(_) => None,
         }
     }
+
+    pub fn position(&self) -> Option<usize> {
+        match self {
+            Session::Cpu(session) => Some(session.position),
+            Session::Cuda(_) => None,
+        }
+    }
+
+    pub fn draft_position(&self) -> Option<usize> {
+        match self {
+            Session::Cpu(session) => Some(session.draft_position),
+            Session::Cuda(_) => None,
+        }
+    }
+
+    pub fn keep_second(&mut self) {
+        if let Session::Cpu(session) = self {
+            session.drop_mid();
+        }
+    }
 }
 
 impl Model {
@@ -78,6 +98,41 @@ impl Model {
                 Ok(Step { hidden: out.hidden, logits: out.logits })
             }
             _ => anyhow::bail!("session does not belong to this model"),
+        }
+    }
+
+    pub fn host_draft(&self) -> bool {
+        match self {
+            Model::Cpu(model) => model.has_draft(),
+            Model::Cuda(_) => false,
+        }
+    }
+
+    pub fn forward_pair(&self, session: &mut Session, first: u32, second: u32) -> Result<Step> {
+        match (self, session) {
+            (Model::Cpu(model), Session::Cpu(session)) => {
+                let out = model.forward(session, &[first, second], true, true);
+                Ok(Step { hidden: out.hidden, logits: out.logits })
+            }
+            _ => anyhow::bail!("paired decoding runs on the CPU backend only"),
+        }
+    }
+
+    pub fn draft(&self, session: &mut Session, hidden_states: &[f32], next_tokens: &[u32]) -> Result<Vec<f32>> {
+        match (self, session) {
+            (Model::Cpu(model), Session::Cpu(session)) => model.draft(session, hidden_states, next_tokens),
+            _ => anyhow::bail!("the draft head runs on the CPU backend only"),
+        }
+    }
+
+    pub fn undo_second(&self, session: &mut Session, position: usize) -> Result<()> {
+        match (self, session) {
+            (Model::Cpu(model), Session::Cpu(session)) => {
+                let config = &model.config;
+                session.rollback_to_mid(position, config.latent_dim, config.rope_keys * config.rope_dim());
+                Ok(())
+            }
+            _ => anyhow::bail!("paired decoding runs on the CPU backend only"),
         }
     }
 }
