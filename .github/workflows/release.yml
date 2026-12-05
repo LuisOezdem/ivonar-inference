@@ -10,7 +10,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  CUDA_VERSION: "12.4.1"
+  CUDA_VERSION: "12.6.3"
 
 jobs:
   build:
@@ -42,6 +42,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
+        if: ${{ !matrix.cuda }}
         with:
           workspaces: rust
           key: ${{ matrix.target }}
@@ -73,16 +74,24 @@ jobs:
       - name: Build
         working-directory: rust
         shell: bash
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: |
+          set +e
+          cargo build --release --locked --target ${{ matrix.target }} -vv > build.log 2>&1
+          STATUS=$?
+          grep -E "warning=|nvcc|error|Finished|panicked" build.log | tail -n 120
+          exit $STATUS
 
       - name: Check that PTX was embedded
         if: matrix.cuda
         working-directory: rust
         shell: bash
         run: |
-          TABLE="$(find target/${{ matrix.target }}/release/build -path '*ivonar-cuda-*/out/kernels.rs' | head -n 1)"
-          test -n "$TABLE"
-          grep -q "ptx: include_str" "$TABLE"
+          find target/${{ matrix.target }}/release/build -path '*ivonar-cuda-*/out/kernels.rs' -exec grep -c "ptx: include_str" {} + || true
+          BINARY=target/${{ matrix.target }}/release/ivonar
+          [ -f "$BINARY" ] || BINARY="$BINARY.exe"
+          COUNT=$(grep -a -c "\.target sm_" "$BINARY" || true)
+          echo "PTX modules in the binary: $COUNT"
+          test "$COUNT" -gt 0
 
       - name: Package (Unix)
         if: runner.os != 'Windows'

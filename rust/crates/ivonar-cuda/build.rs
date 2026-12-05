@@ -130,6 +130,9 @@ fn main() {
                         .arg("-std=c++17")
                         .arg("-x")
                         .arg("cu");
+                    if cfg!(windows) || env::var("CARGO_CFG_WINDOWS").is_ok() {
+                        command.arg("-allow-unsupported-compiler");
+                    }
                     for (name, value) in &defines {
                         command.arg(format!("-D{name}={value}"));
                     }
@@ -152,6 +155,7 @@ fn main() {
             }
             panic!("nvcc failed for compute_{arch} with {key}:\n{log}");
         }
+        println!("cargo:warning=nvcc {version}: {} kernel variants embedded", entries.len());
     } else {
         println!("cargo:warning=nvcc was not found (set IVONAR_NVCC), the CUDA backend is built without kernels");
     }
