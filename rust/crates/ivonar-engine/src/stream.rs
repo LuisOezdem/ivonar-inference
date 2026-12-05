@@ -299,9 +299,10 @@ pub fn stream_text(
     speculate: bool,
     cache: &std::sync::Mutex<Option<ivonar_cuda::CudaSession>>,
     prompt_cache: &std::sync::Mutex<Option<PromptCache>>,
+    base: Option<(&std::sync::Mutex<Option<PromptCache>>, usize)>,
     on_piece: &mut dyn FnMut(&str) -> bool,
 ) -> Result<usize> {
-    stream_tokens(model, tokenizer, options, rng, seed, speculate, cache, prompt_cache, on_piece, None)
+    stream_tokens(model, tokenizer, options, rng, seed, speculate, cache, prompt_cache, base, on_piece, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -314,6 +315,7 @@ pub fn stream_tokens(
     speculate: bool,
     cache: &std::sync::Mutex<Option<ivonar_cuda::CudaSession>>,
     prompt_cache: &std::sync::Mutex<Option<PromptCache>>,
+    base: Option<(&std::sync::Mutex<Option<PromptCache>>, usize)>,
     on_piece: &mut dyn FnMut(&str) -> bool,
     trace: Option<&mut Vec<u32>>,
 ) -> Result<usize> {
@@ -369,10 +371,37 @@ pub fn stream_tokens(
                     (session, logits, sync)
                 }
                 None => {
-                    let mut session = other.session()?;
-                    let mut sync = drafting.then(DraftSync::default);
-                    let logits = prefill(other, &mut session, &token_ids, sync.as_mut(), width)?;
-                    (session, logits, sync)
+                    let mut start: Option<(Session, Option<DraftSync>, usize)> = None;
+                    if let Some((slot, base_len)) = base.filter(|(_, len)| *len >= 16 && *len < token_ids.len()) {
+                        let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+                        let usable = guard.as_ref().is_some_and(|c| {
+                            c.ids.as_slice() == &token_ids[..base_len]
+                                && (!drafting || c.draft.as_ref().is_some_and(|sync| sync.matches(&c.session)))
+                        });
+                        if !usable {
+                            let mut session = other.session()?;
+                            let mut sync = drafting.then(DraftSync::default);
+                            let logits = prefill(other, &mut session, &token_ids[..base_len], sync.as_mut(), width)?;
+                            *guard = Some(PromptCache { ids: token_ids[..base_len].to_vec(), session, logits, draft: sync });
+                        }
+                        if let Some(cache) = guard.as_ref() {
+                            if let Some(session) = cache.session.try_clone() {
+                                start = Some((session, cache.draft.clone().filter(|_| drafting), base_len));
+                            }
+                        }
+                    }
+                    match start {
+                        Some((mut session, mut sync, done)) => {
+                            let logits = prefill(other, &mut session, &token_ids[done..], sync.as_mut(), width)?;
+                            (session, logits, sync)
+                        }
+                        None => {
+                            let mut session = other.session()?;
+                            let mut sync = drafting.then(DraftSync::default);
+                            let logits = prefill(other, &mut session, &token_ids, sync.as_mut(), width)?;
+                            (session, logits, sync)
+                        }
+                    }
                 }
             };
             if let Some(snapshot) = session.try_clone() {

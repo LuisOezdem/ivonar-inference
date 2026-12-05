@@ -97,6 +97,7 @@ pub struct Engine {
     pub speculative: bool,
     pub gpu_session: std::sync::Mutex<Option<ivonar_cuda::CudaSession>>,
     pub prompt_cache: std::sync::Mutex<Option<crate::stream::PromptCache>>,
+    pub base_cache: std::sync::Mutex<Option<crate::stream::PromptCache>>,
     pub clock_anchor: std::sync::Mutex<Option<i64>>,
     pub path: std::path::PathBuf,
     pub stage: String,
@@ -111,7 +112,7 @@ fn last_user_index(messages: &[ChatMessage]) -> usize {
 impl Engine {
     pub fn new(model: Model, tokenizer: Tokenizer, defaults: Settings) -> Self {
         let context_tokens = model.config().seq_len;
-        Self { model, tokenizer, context_tokens, defaults, seed: None, speculative: true, gpu_session: std::sync::Mutex::new(None), prompt_cache: std::sync::Mutex::new(None), clock_anchor: std::sync::Mutex::new(None), path: std::path::PathBuf::new(), stage: String::new(), step: 0, lineup: String::new() }
+        Self { model, tokenizer, context_tokens, defaults, seed: None, speculative: true, gpu_session: std::sync::Mutex::new(None), prompt_cache: std::sync::Mutex::new(None), base_cache: std::sync::Mutex::new(None), clock_anchor: std::sync::Mutex::new(None), path: std::path::PathBuf::new(), stage: String::new(), step: 0, lineup: String::new() }
     }
 
     pub fn describe(&self) -> EngineInfo {
@@ -141,6 +142,18 @@ impl Engine {
         let chosen = keep.unwrap_or(seconds);
         *anchor = Some(chosen);
         Moment::from_unix(chosen)
+    }
+
+    fn base_tokens(&self, prompt: &str) -> usize {
+        const HEAD: &str = "<|im_start|><|system|>";
+        const END: &str = "<|im_end|>";
+        if !prompt.starts_with(HEAD) {
+            return 0;
+        }
+        match prompt.find(END) {
+            Some(index) => self.count_tokens(&prompt[..index + END.len()]),
+            None => 0,
+        }
     }
 
     pub fn count_tokens(&self, text: &str) -> usize {
@@ -241,6 +254,7 @@ impl Engine {
             forbid_tool_calls,
         };
         let rng = self.seed.map(Rng::seeded).unwrap_or_else(Rng::from_time);
+        let base_tokens = self.base_tokens(&prompt);
         let mut route = |delta: &str, pieces: &mut Vec<String>, result: &mut GenerationResult| -> bool {
             let mut first_stage = Vec::new();
             let mut halt = false;
@@ -263,7 +277,7 @@ impl Engine {
             }
             !halt
         };
-        stream_text(&self.model, &self.tokenizer, &options, rng, self.seed, self.speculative, &self.gpu_session, &self.prompt_cache, &mut |delta| {
+        stream_text(&self.model, &self.tokenizer, &options, rng, self.seed, self.speculative, &self.gpu_session, &self.prompt_cache, Some((&self.base_cache, base_tokens)), &mut |delta| {
             let keep = route(delta, &mut pieces, &mut result);
             if !keep {
                 stopped = true;

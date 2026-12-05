@@ -82,6 +82,7 @@ pub struct AppConfig {
     pub registry: Option<Arc<ModelRegistry>>,
     pub pull: Option<Arc<PullJob>>,
     pub tools: Option<ToolConfig>,
+    pub warm: bool,
 }
 
 pub struct App {
@@ -91,6 +92,7 @@ pub struct App {
     pull: Option<Arc<PullJob>>,
     system: Mutex<String>,
     tools: Mutex<ToolConfig>,
+    warm: bool,
 }
 
 type Shared = Arc<App>;
@@ -103,7 +105,11 @@ pub fn create_app(config: AppConfig) -> Router {
         pull: config.pull,
         system: Mutex::new(config.default_system.unwrap_or_else(|| system_for(true))),
         tools: Mutex::new(config.tools.unwrap_or_else(tooling::disabled_config)),
+        warm: config.warm,
     });
+    if app.warm {
+        warm(&app);
+    }
     let mut router = Router::new()
         .route("/health", get(status_route))
         .route("/api/status", get(status_route))
@@ -271,6 +277,18 @@ impl App {
     }
 }
 
+fn warm(app: &Shared) {
+    let app = app.clone();
+    let _ = std::thread::Builder::new().name("ivonar-warm".into()).spawn(move || {
+        let Some(current) = app.active() else { return };
+        let messages = app.with_system(vec![ChatMessage { role: "user".into(), content: "Hi".into() }], None);
+        let toolbox = app.chat_toolbox();
+        let mut settings = current.defaults();
+        settings.max_tokens = 1;
+        let _ = current.run(&messages, &settings, toolbox.as_ref(), &mut |_| true);
+    });
+}
+
 fn host_of(value: &str) -> &str {
     let rest = value.split("://").nth(1).unwrap_or(value);
     rest.split('/').next().unwrap_or(rest)
@@ -431,6 +449,9 @@ async fn switch_model(State(app): State<Shared>, body: Bytes) -> Reply {
     }
     let status = blocking(move || -> Result<Value, ApiError> {
         app.switched(&name)?;
+        if app.warm {
+            warm(&app);
+        }
         Ok(app.status())
     })
     .await??;

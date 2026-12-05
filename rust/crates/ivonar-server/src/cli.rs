@@ -409,6 +409,7 @@ pub fn serve(args: &ServeArgs, runtime: &Runtime, console: &mut Console) -> Resu
         registry: Some(registry.clone()),
         pull: Some(pull),
         tools: Some(tools.clone()),
+        warm: true,
     });
     let (listener, port) = free_port(&args.host, args.port)?;
     let shown = if args.host == "0.0.0.0" || args.host == "::" { "127.0.0.1" } else { args.host.as_str() };

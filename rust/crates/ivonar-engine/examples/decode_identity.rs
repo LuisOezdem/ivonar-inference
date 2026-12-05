@@ -92,7 +92,7 @@ fn main() -> Result<()> {
         let mut text = String::new();
         let started = Instant::now();
         let mut first: Option<f64> = None;
-        stream_tokens(&engine.model, &engine.tokenizer, &options, rng, engine.seed, engine.speculative, &engine.gpu_session, &engine.prompt_cache, &mut |piece| {
+        stream_tokens(&engine.model, &engine.tokenizer, &options, rng, engine.seed, engine.speculative, &engine.gpu_session, &engine.prompt_cache, None, &mut |piece| {
             if first.is_none() {
                 first = Some(started.elapsed().as_secs_f64());
             }
