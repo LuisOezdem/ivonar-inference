@@ -13,8 +13,54 @@ env:
   CUDA_VERSION: "12.6.3"
 
 jobs:
+  ptx:
+    name: compile GPU kernels
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install the CUDA compiler
+        id: cuda
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: ${{ env.CUDA_VERSION }}
+          method: network
+          sub-packages: '["nvcc", "cudart-dev"]'
+
+      - name: Compile the kernels to PTX
+        working-directory: rust
+        shell: bash
+        run: |
+          NVCC="$(command -v nvcc || echo "${{ steps.cuda.outputs.CUDA_PATH }}/bin/nvcc")"
+          "$NVCC" --version
+          set +e
+          IVONAR_NVCC="$NVCC" IVONAR_PTX_EXPORT="$GITHUB_WORKSPACE/ptx" cargo build --release --locked -p ivonar-cuda -vv > build.log 2>&1
+          STATUS=$?
+          grep -E "warning=|error|panicked" build.log | tail -n 60
+          if [ $STATUS -ne 0 ]; then
+            echo "::error title=ptx build log::$(tail -n 60 build.log | sed ':a;N;$!ba;s/%/%25/g;s/\r//g;s/\n/%0A/g')"
+          fi
+          exit $STATUS
+
+      - name: Check the kernels
+        shell: bash
+        run: |
+          COUNT=$(($(wc -l < ptx/index.tsv) - 1))
+          echo "PTX variants: $COUNT"
+          echo "::notice title=kernels::$COUNT PTX variants, $(head -n 1 ptx/index.tsv)"
+          test "$COUNT" -gt 0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ptx
+          path: ptx
+          if-no-files-found: error
+
   build:
     name: build ${{ matrix.target }}
+    needs: ptx
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -23,7 +69,6 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
             cuda: true
-            cuda_packages: '["nvcc", "cudart-dev"]'
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
             cuda: false
@@ -33,7 +78,6 @@ jobs:
           - target: x86_64-pc-windows-msvc
             os: windows-2022
             cuda: true
-            cuda_packages: '["nvcc", "cudart"]'
     steps:
       - uses: actions/checkout@v4
 
@@ -47,29 +91,16 @@ jobs:
           workspaces: rust
           key: ${{ matrix.target }}
 
-      - name: Install the CUDA toolkit
+      - uses: actions/download-artifact@v4
         if: matrix.cuda
-        id: cuda
-        uses: Jimver/cuda-toolkit@v0.2.36
         with:
-          cuda: ${{ env.CUDA_VERSION }}
-          method: network
-          sub-packages: ${{ matrix.cuda_packages }}
+          name: ptx
+          path: ptx
 
-      - name: Set up MSVC for nvcc
-        if: matrix.cuda && runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
-
-      - name: Point the CUDA build at nvcc
+      - name: Use the compiled kernels
         if: matrix.cuda
         shell: bash
-        run: |
-          NVCC="$(command -v nvcc || true)"
-          if [ -z "$NVCC" ]; then
-            NVCC="${{ steps.cuda.outputs.CUDA_PATH }}/bin/nvcc"
-          fi
-          "$NVCC" --version
-          echo "IVONAR_NVCC=$NVCC" >> "$GITHUB_ENV"
+        run: echo "IVONAR_PTX_DIR=${{ github.workspace }}/ptx" >> "$GITHUB_ENV"
 
       - name: Build
         working-directory: rust
@@ -78,7 +109,10 @@ jobs:
           set +e
           cargo build --release --locked --target ${{ matrix.target }} -vv > build.log 2>&1
           STATUS=$?
-          grep -E "warning=|nvcc|error|Finished|panicked" build.log | tail -n 120
+          grep -E "warning=|error|Finished|panicked" build.log | tail -n 120
+          if [ $STATUS -ne 0 ]; then
+            echo "::error title=build log::$(grep -v '^ *Running\|^ *Fresh\|^ *Compiling\|^ *Dirty' build.log | tail -n 60 | sed ':a;N;$!ba;s/%/%25/g;s/\r//g;s/\n/%0A/g')"
+          fi
           exit $STATUS
 
       - name: Check that PTX was embedded
@@ -86,11 +120,11 @@ jobs:
         working-directory: rust
         shell: bash
         run: |
-          find target/${{ matrix.target }}/release/build -path '*ivonar-cuda-*/out/kernels.rs' -exec grep -c "ptx: include_str" {} + || true
           BINARY=target/${{ matrix.target }}/release/ivonar
           [ -f "$BINARY" ] || BINARY="$BINARY.exe"
           COUNT=$(grep -a -c "\.target sm_" "$BINARY" || true)
           echo "PTX modules in the binary: $COUNT"
+          echo "::notice title=embedded::$COUNT PTX modules in $BINARY"
           test "$COUNT" -gt 0
 
       - name: Package (Unix)
@@ -124,6 +158,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: assets
+          pattern: ivonar-*
           merge-multiple: true
 
       - name: Write checksums

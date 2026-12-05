@@ -91,10 +91,28 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let table = out.join("kernels.rs");
-    let compiler = nvcc();
+    println!("cargo:rerun-if-env-changed=IVONAR_PTX_DIR");
+    println!("cargo:rerun-if-env-changed=IVONAR_PTX_EXPORT");
+    let prebuilt = env::var("IVONAR_PTX_DIR").ok().filter(|dir| !dir.is_empty()).map(PathBuf::from);
+    let compiler = if prebuilt.is_some() { None } else { nvcc() };
     let mut entries: Vec<(u32, String, PathBuf)> = Vec::new();
     let mut version = String::new();
-    if let Some(compiler) = compiler {
+    if let Some(dir) = prebuilt {
+        let index = fs::read_to_string(dir.join("index.tsv")).expect("IVONAR_PTX_DIR has an index.tsv");
+        let mut lines = index.lines();
+        version = lines.next().unwrap_or("").to_string();
+        for (position, line) in lines.enumerate() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() != 3 {
+                continue;
+            }
+            let arch: u32 = parts[0].parse().expect("arch in index.tsv");
+            let target = out.join(format!("ternary_{position}.ptx"));
+            fs::copy(dir.join(parts[2]), &target).expect("copy a prebuilt PTX file");
+            entries.push((arch, parts[1].to_string(), target));
+        }
+        println!("cargo:warning=prebuilt PTX ({version}): {} kernel variants embedded", entries.len());
+    } else if let Some(compiler) = compiler {
         if let Ok(output) = Command::new(&compiler).arg("--version").output() {
             version = String::from_utf8_lossy(&output.stdout).lines().last().unwrap_or("").trim().to_string();
         }
@@ -156,6 +174,17 @@ fn main() {
             panic!("nvcc failed for compute_{arch} with {key}:\n{log}");
         }
         println!("cargo:warning=nvcc {version}: {} kernel variants embedded", entries.len());
+        if let Ok(export) = env::var("IVONAR_PTX_EXPORT") {
+            let export = PathBuf::from(export);
+            fs::create_dir_all(&export).expect("create the PTX export folder");
+            let mut index = format!("{version}\n");
+            for (position, (arch, key, path)) in entries.iter().enumerate() {
+                let name = format!("ternary_{position}.ptx");
+                fs::copy(path, export.join(&name)).expect("export a PTX file");
+                index.push_str(&format!("{arch}\t{key}\t{name}\n"));
+            }
+            fs::write(export.join("index.tsv"), index).expect("write index.tsv");
+        }
     } else {
         println!("cargo:warning=nvcc was not found (set IVONAR_NVCC), the CUDA backend is built without kernels");
     }
