@@ -35,6 +35,20 @@ def test_several_models_start_with_the_first_and_stay_switchable(tmp_path: Path)
     assert resolve_model_path("nano", root=tmp_path) == nano
 
 
+def test_mini_is_preferred_when_no_model_is_named(tmp_path: Path, isolated_home: Path) -> None:
+    nano = _release(isolated_home / "elsewhere", "ivonar-nano")
+    early = tmp_path / "models" / "a-model"
+    early.mkdir(parents=True)
+    (early / MODEL_FILE).write_bytes(b"x")
+    (early / "tokenizer.json").write_text("{}", encoding="utf-8")
+    assert resolve_model_path(None, root=tmp_path) == early / MODEL_FILE
+    mini = _release(isolated_home, "ivonar-mini")
+    assert available_models(tmp_path)[0] == early / MODEL_FILE
+    assert resolve_model_path(None, root=tmp_path) == mini
+    assert paths.preferred_model([nano, mini]) == mini
+    assert paths.preferred_model([nano]) == nano
+
+
 def test_missing_models_explain_what_to_do(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match="ivonar pull"):
         resolve_model_path(None, root=tmp_path)

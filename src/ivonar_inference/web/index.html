@@ -208,6 +208,11 @@ textarea.control { resize: vertical; font-family: var(--font); line-height: 1.45
   border: 0; border-radius: 0; font-size: 12.9px; line-height: 1.55; white-space: pre;
 }
 .content blockquote { margin: 8px 0; padding-left: 12px; border-left: 3px solid var(--line-strong); color: var(--text-dim); }
+.content .table-wrap { margin: 10px 0; overflow-x: auto; }
+.content .boxed { display: inline-block; padding: 0 6px; border: 1.5px solid var(--line-strong); border-radius: 6px; font-weight: 600; }
+.content table { border-collapse: collapse; font-size: .94em; }
+.content th, .content td { border: 1px solid var(--line); padding: 5px 10px; text-align: left; vertical-align: top; }
+.content th { background: var(--code-bg); font-weight: 600; }
 .tools { display: flex; gap: 4px; margin-top: 6px; opacity: 0; transition: opacity .12s ease; }
 .msg:hover .tools, .msg:focus-within .tools { opacity: 1; }
 .tool-btn { font-size: 11.5px; color: var(--text-faint); padding: 3px 7px; border-radius: 5px; }
@@ -217,6 +222,22 @@ textarea.control { resize: vertical; font-family: var(--font); line-height: 1.45
 .cursor { display: inline-block; width: 7px; height: 15px; background: var(--accent); vertical-align: -2px; animation: blink 1s steps(2) infinite; }
 @keyframes blink { 50% { opacity: 0; } }
 .divider { display: flex; align-items: center; gap: 10px; color: var(--text-faint); font-size: 11.5px; }
+.toolcall {
+  margin: 8px 0; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg-sunken);
+  font-size: 12.5px; color: var(--text-dim);
+}
+.toolcall summary { cursor: pointer; padding: 6px 10px; list-style: none; display: flex; gap: 6px; align-items: baseline; min-width: 0; }
+.toolcall summary::-webkit-details-marker { display: none; }
+.toolcall summary::before { content: "\25B8"; color: var(--text-faint); flex: none; transition: transform .12s ease; }
+.toolcall[open] summary::before { transform: rotate(90deg); }
+.toolcall summary b { color: var(--text); font-weight: 600; }
+.toolcall summary .preview { color: var(--text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.toolcall.failed summary b { color: var(--danger); }
+.toolcall .payload {
+  margin: 0; padding: 8px 10px; border-top: 1px solid var(--line); font-family: var(--mono); font-size: 12px;
+  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow-y: auto;
+}
+.tool-running { font-size: 12.5px; color: var(--text-faint); margin: 6px 0; }
 .divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: var(--line); }
 
 .empty { text-align: center; padding: 60px 20px; color: var(--text-dim); }
@@ -399,7 +420,7 @@ dialog::backdrop { background: rgba(0, 0, 0, .5); }
       <div class="field">
         <label for="sys">System message</label>
         <textarea class="control" id="sys" rows="4"></textarea>
-        <div class="hint">Sent before every conversation. Empty means none.</div>
+        <div class="hint" id="sys-hint">Sent before every conversation. Empty means none.</div>
       </div>
       <div class="row2">
         <div class="field">
@@ -422,6 +443,15 @@ dialog::backdrop { background: rgba(0, 0, 0, .5); }
           <input class="control" id="rep" type="number" min="1" max="2" step="0.05">
           <div class="hint">Above 1 discourages loops</div>
         </div>
+        <div class="field">
+          <label for="ngram">No-repeat n-gram</label>
+          <input class="control" id="ngram" type="number" min="0" max="16" step="1">
+          <div class="hint">0 is off; 3 or 4 blocks repeated phrases</div>
+        </div>
+      </div>
+      <div class="field">
+        <label>Tools</label>
+        <label class="check"><input type="checkbox" id="calc"> Calculator</label>
       </div>
       <div class="field">
         <label>Defaults</label>
@@ -458,9 +488,15 @@ dialog::backdrop { background: rgba(0, 0, 0, .5); }
 <div id="toast"></div>
 
 <script>
-const RECOMMENDED = { system: "Your name is Ivonar. Give a helpful answer to what the user writes.", temperature: 0.5, top_k: 40, max_tokens: 512, repetition_penalty: 1.15 };
+const SETTING_FIELDS = { temperature: "temp", top_k: "topk", max_tokens: "maxtok", repetition_penalty: "rep", no_repeat_ngram_size: "ngram" };
 
 const $ = (id) => document.getElementById(id);
+const DATE_LINE = "Current date: {date} ({weekday}), time {time} UTC";
+const shownSystem = (text) => (text || "").split("\n").filter((line) => line !== DATE_LINE).join("\n").trim();
+function sentSystem(text) {
+  const t = text.trim();
+  return !state.dateLine || !t || t.includes("Current date:") ? t : t + "\n" + DATE_LINE;
+}
 const state = {
   chats: [], current: null, messages: [], status: null, ready: true, watching: false,
   streaming: false, controller: null, filter: "", pinned: true,
@@ -468,11 +504,116 @@ const state = {
 
 const esc = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
+const SYMBOLS = {
+  times: "×", cdot: "·", div: "÷", pm: "±", mp: "∓", le: "≤", leq: "≤", ge: "≥", geq: "≥", neq: "≠", ne: "≠",
+  approx: "≈", equiv: "≡", pi: "π", infty: "∞", alpha: "α", beta: "β", gamma: "γ", delta: "δ", theta: "θ",
+  lambda: "λ", mu: "μ", sigma: "σ", omega: "ω", Delta: "Δ", Sigma: "Σ", sum: "∑", prod: "∏", int: "∫",
+  rightarrow: "→", to: "→", Rightarrow: "⇒", leftarrow: "←", implies: "⇒", iff: "⇔", in: "∈", notin: "∉",
+  cup: "∪", cap: "∩", subset: "⊂", subseteq: "⊆", forall: "∀", exists: "∃", ldots: "…", cdots: "⋯", dots: "…",
+  circ: "°", degree: "°", angle: "∠", perp: "⊥", parallel: "∥", neg: "¬", land: "∧", lor: "∨", log: "log",
+  ln: "ln", sin: "sin", cos: "cos", tan: "tan", max: "max", min: "min", lim: "lim", quad: " ", qquad: "  ",
+};
+const SUPERSCRIPT = { "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴", "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹", "-": "⁻", "+": "⁺", n: "ⁿ" };
+
+function group(text, start) {
+  if (text[start] !== "{") return null;
+  let depth = 0;
+  for (let i = start; i < text.length; i++) {
+    if (text[i] === "{") depth++;
+    else if (text[i] === "}" && --depth === 0) return { body: text.slice(start + 1, i), end: i + 1 };
+  }
+  return null;
+}
+
+function simple(text) {
+  return /^[\w.²³⁴⁵⁶⁷⁸⁹⁰¹π√]+$/.test(text);
+}
+
+function latex(text) {
+  if (!/\\[A-Za-z(\[]|\$\$/.test(text)) return text;
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] !== "\\") { out += text[i++]; continue; }
+    const name = (text.slice(i + 1).match(/^[A-Za-z]+/) || [""])[0];
+    if (!name) {
+      const next = text[i + 1];
+      if ("()[]".includes(next)) { i += 2; continue; }
+      if (",;:! ".includes(next)) { out += next === "!" ? "" : " "; i += 2; continue; }
+      if (next === "\\") { out += " "; i += 2; continue; }
+      out += next || "";
+      i += 2;
+      continue;
+    }
+    let j = i + 1 + name.length;
+    if (["boxed", "text", "textbf", "mathrm", "mathbf", "operatorname", "mbox", "fbox"].includes(name)) {
+      const g = group(text, j);
+      if (g) {
+        const body = latex(g.body);
+        out += name === "boxed" || name === "fbox" ? "\u0001" + body + "\u0002" : body;
+        i = g.end;
+        continue;
+      }
+    }
+    if (name === "frac" || name === "dfrac" || name === "tfrac") {
+      const a = group(text, j);
+      const b = a && group(text, a.end);
+      if (a && b) {
+        const top = latex(a.body), bottom = latex(b.body);
+        out += (simple(top) ? top : `(${top})`) + "/" + (simple(bottom) ? bottom : `(${bottom})`);
+        i = b.end;
+        continue;
+      }
+    }
+    if (name === "sqrt") {
+      const g = group(text, j);
+      if (g) {
+        const body = latex(g.body);
+        out += simple(body) ? "√" + body : `√(${body})`;
+        i = g.end;
+        continue;
+      }
+    }
+    if (name === "left" || name === "right" || name === "big" || name === "Big" || name === "displaystyle") { i = j; continue; }
+    out += SYMBOLS[name] !== undefined ? SYMBOLS[name] : name;
+    i = j;
+  }
+  return out
+    .replace(/\$\$/g, "")
+    .replace(/\^\{([0-9n+-]+)\}|\^([0-9n])/g, (m, a, b) => [...(a || b)].map((c) => SUPERSCRIPT[c] || c).join(""))
+    .replace(/\^\{°\}|\^°/g, "°")
+    .replace(/\{([^{}]*)\}/g, "$1");
+}
+
+function math(text) {
+  return text
+    .split(/(`[^`\n]+`)/)
+    .map((piece, k) => (k % 2 ? piece : latex(piece.replace(/\$([^$\n]*[\\^_][^$\n]*)\$/g, "$1"))))
+    .join("");
+}
+
 function inline(text) {
-  return esc(text)
+  return esc(math(text))
+    .replace(/\u0001([^\u0002]*)\u0002/g, '<span class="boxed">$1</span>')
     .replace(/`([^`\n]+)`/g, "<code>$1</code>")
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/(^|[\s(])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+}
+
+function isRow(line) {
+  const t = line.trim();
+  return t.startsWith("|") && t.length > 1 && t.slice(1).includes("|");
+}
+
+function isDivider(line) {
+  return /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$/.test(line);
+}
+
+function cells(line) {
+  let t = line.trim();
+  if (t.startsWith("|")) t = t.slice(1);
+  if (t.endsWith("|")) t = t.slice(0, -1);
+  return t.split("|").map((c) => c.trim());
 }
 
 function render(text) {
@@ -489,8 +630,23 @@ function render(text) {
       return;
     }
     let list = null;
-    for (const raw of part.split("\n")) {
-      const line = raw.trimEnd();
+    const lines = part.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trimEnd();
+      if (isRow(line) && i + 1 < lines.length && isDivider(lines[i + 1].trim())) {
+        if (list) { out.push(`</${list}>`); list = null; }
+        const head = cells(line);
+        const rows = [];
+        i += 2;
+        while (i < lines.length && isRow(lines[i].trim())) { rows.push(cells(lines[i].trim())); i++; }
+        i--;
+        out.push(
+          `<div class="table-wrap"><table><thead><tr>${head.map((c) => `<th>${inline(c)}</th>`).join("")}</tr></thead><tbody>` +
+          rows.map((r) => `<tr>${head.map((_, k) => `<td>${inline(r[k] ?? "")}</td>`).join("")}</tr>`).join("") +
+          `</tbody></table></div>`
+        );
+        continue;
+      }
       const bullet = line.match(/^\s*[-*]\s+(.*)$/);
       const numbered = line.match(/^\s*(\d+)\.\s+(.*)$/);
       const heading = line.match(/^(#{1,3})\s+(.*)$/);
@@ -508,6 +664,85 @@ function render(text) {
     }
     if (list) out.push(`</${list}>`);
   });
+  return out.join("");
+}
+
+function parseCall(body) {
+  const text = body.trim().replace(/^```[A-Za-z]*\s*|\s*```$/g, "");
+  const attempts = [text];
+  const start = text.indexOf("{"), end = text.lastIndexOf("}");
+  if (start >= 0 && end > start) attempts.push(text.slice(start, end + 1));
+  const relaxed = attempts[attempts.length - 1].replace(/,\s*([}\]])/g, "$1")
+    .replace(/\bTrue\b/g, "true").replace(/\bFalse\b/g, "false").replace(/\bNone\b/g, "null");
+  attempts.push(relaxed);
+  if (!relaxed.includes('"')) attempts.push(relaxed.replace(/'/g, '"'));
+  for (const attempt of attempts) {
+    try {
+      let value = JSON.parse(attempt);
+      if (value && value.function && typeof value.function === "object") value = value.function;
+      if (value && typeof value.name === "string") {
+        let args = value.arguments ?? value.parameters ?? {};
+        if (typeof args === "string") { try { args = JSON.parse(args); } catch (e) { } }
+        return { name: value.name, args };
+      }
+    } catch (e) { }
+  }
+  return { name: "", args: body.trim(), invalid: true };
+}
+
+function preview(value) {
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  return text.length > 90 ? text.slice(0, 90) + "…" : text;
+}
+
+function isFinalName(name) {
+  return typeof name === "string" && name.trim().split(".").pop().replace(/[- ]/g, "_").toLowerCase() === "final_answer";
+}
+
+function callHtml(call, decided) {
+  if (!decided && call.name === "final_answer" && !call.invalid) {
+    const answer = call.args && typeof call.args === "object" ? (call.args.answer ?? call.args.text ?? "") : call.args;
+    return render(typeof answer === "string" ? answer : JSON.stringify(answer));
+  }
+  const args = typeof call.args === "string" ? call.args : JSON.stringify(call.args, null, 2);
+  const title = call.invalid ? "Unreadable tool call" : `Called <b>${esc(call.name)}</b>`;
+  return `<details class="toolcall${call.invalid ? " failed" : ""}"><summary>${title}<span class="preview">${esc(preview(call.args))}</span></summary><pre class="payload">${esc(args)}</pre></details>`;
+}
+
+function resultHtml(content) {
+  let failed = content.startsWith("Observation:\nError:");
+  try { const value = JSON.parse(content); failed = !!(value && typeof value === "object" && "error" in value); } catch (e) { }
+  return `<details class="toolcall${failed ? " failed" : ""}"><summary><b>${failed ? "Tool error" : "Result"}</b><span class="preview">${esc(preview(content))}</span></summary><pre class="payload">${esc(content)}</pre></details>`;
+}
+
+function renderAssistant(text, streaming, verdict) {
+  const out = [];
+  const pattern = /<tool_call\b[^>]*>([\s\S]*?)<\/tool_call\s*>/gi;
+  const blocks = [];
+  let match;
+  while ((match = pattern.exec(text))) blocks.push({ start: match.index, end: pattern.lastIndex, call: parseCall(match[1]) });
+  const answer = verdict && typeof verdict.answer === "string" ? verdict.answer : null;
+  let final = -1;
+  if (answer !== null && blocks.length) {
+    final = blocks.findIndex((block) => !block.call.invalid && isFinalName(block.call.name));
+    if (final < 0) final = blocks.length - 1;
+  }
+  let last = 0;
+  blocks.forEach((block, index) => {
+    out.push(render(text.slice(last, block.start)));
+    out.push(index === final ? render(answer) : callHtml(block.call, verdict !== undefined));
+    last = block.end;
+  });
+  let rest = text.slice(last);
+  const open = rest.search(/<tool_call\b/i);
+  if (open >= 0) {
+    out.push(render(rest.slice(0, open)));
+    out.push('<div class="tool-running">Writing a tool call…</div>');
+  } else {
+    if (streaming) rest = rest.replace(/<(t(o(o(l(_(c(a(l(l)?)?)?)?)?)?)?)?)?$/, "");
+    out.push(render(rest));
+  }
+  if (answer !== null && final < 0) out.push(render(answer));
   return out.join("");
 }
 
@@ -539,11 +774,18 @@ async function loadStatus() {
   state.status = await api("/api/status");
   const s = state.status;
   state.ready = !!s.ready;
-  $("sys").value = s.system || "";
+  state.dateLine = ((s.recommended && s.recommended.system) || s.system || "").includes(DATE_LINE);
+  $("sys").value = shownSystem(s.system);
+  $("sys-hint").textContent = state.dateLine
+    ? "Sent before every conversation. Today's date and time are added automatically. Empty means none."
+    : "Sent before every conversation. Empty means none.";
   $("temp").value = s.defaults.temperature;
   $("topk").value = s.defaults.top_k;
   $("maxtok").value = s.defaults.max_tokens;
   $("rep").value = s.defaults.repetition_penalty;
+  $("ngram").value = s.defaults.no_repeat_ngram_size ?? 0;
+  const tools = s.tools || { calculator: false };
+  $("calc").checked = !!tools.calculator;
   setComposer(state.ready);
   if (!state.ready) {
     $("model-pill").innerHTML = "<b>no model yet</b>";
@@ -587,7 +829,7 @@ function downloadDetail(job) {
 function setupNode() {
   const s = state.status || {};
   const job = s.download || { phase: "idle" };
-  const catalog = s.catalog || { title: "Ivonar Nano", size_mb: 100, folder: "" };
+  const catalog = s.catalog || { title: "Ivonar", size_mb: 100, folder: "" };
   const node = document.createElement("div");
   node.className = "setup";
   node.dataset.phase = job.phase;
@@ -692,16 +934,16 @@ async function checkForModels() {
 }
 
 async function saveSettings() {
+  const body = { system: sentSystem($("sys").value), calculator: $("calc").checked };
+  const shown = (state.status && state.status.defaults) || {};
+  for (const [name, id] of Object.entries(SETTING_FIELDS)) {
+    const value = name === "no_repeat_ngram_size" ? Number($(id).value) || 0 : Number($(id).value);
+    if (value !== shown[name]) body[name] = value;
+  }
   try {
     state.status = await api("/api/settings", {
       method: "POST",
-      body: JSON.stringify({
-        system: $("sys").value,
-        temperature: Number($("temp").value),
-        top_k: Number($("topk").value),
-        max_tokens: Number($("maxtok").value),
-        repetition_penalty: Number($("rep").value),
-      }),
+      body: JSON.stringify(body),
     });
     await loadStatus();
     toast("Settings saved");
@@ -890,16 +1132,44 @@ function drawThread() {
     empty.className = "empty";
     empty.innerHTML = `<img class="logo" style="width:44px;height:44px;margin:0 auto" src="/assets/ivonar-logo.png" alt="">
       <h2>How can I help?</h2>
-      <p>Ivonar runs entirely on this computer and answers in English only for now. It can make mistakes, so check anything important.</p>`;
+      <p>Ivonar runs entirely on this computer. It can make mistakes, so check anything important.</p>`;
     thread.append(empty);
     return;
   }
+  let group = null;
   for (const message of visible) {
-    thread.append(messageNode(message.role, render(message.content), stampText(message.meta)));
+    if (message.role === "user") {
+      group = null;
+      thread.append(messageNode("user", render(message.content)));
+      continue;
+    }
+    const verdict = typeof message.answer === "string" ? { answer: message.answer } : null;
+    const html = message.role === "tool" ? resultHtml(message.content) : renderAssistant(message.content, false, verdict);
+    if (!group) {
+      group = messageNode("assistant", html);
+      thread.append(group);
+    } else {
+      group.querySelector(".content").insertAdjacentHTML("beforeend", html);
+    }
+    if (message.meta) group.querySelector(".body").insertAdjacentHTML("beforeend", `<div class="stamp">${esc(stampText(message.meta))}</div>`);
     if (message.dropped) {
       thread.insertAdjacentHTML("beforeend", `<div class="divider">Earlier turns dropped to free context (${message.dropped})</div>`);
+      group = null;
     }
   }
+}
+
+async function syncMessages(meta) {
+  const previous = state.messages;
+  const chat = await api(`/api/chats/${state.current}`);
+  const messages = chat.messages.map((message, index) => {
+    const known = previous[index];
+    return known && known.role === message.role && known.content === message.content
+      ? { ...message, meta: known.meta, dropped: known.dropped } : message;
+  });
+  const lastAnswer = messages.length && messages[messages.length - 1].role !== "user" ? messages[messages.length - 1] : null;
+  if (lastAnswer && meta) { lastAnswer.meta = meta; lastAnswer.dropped = meta.dropped_messages; }
+  state.messages = messages;
 }
 
 function toBottom(smooth) {
@@ -946,7 +1216,14 @@ async function streamAnswer(action, body) {
   setStreaming(true);
 
   let answer = "";
+  let earlier = "";
+  let running = "";
+  let verdict;
   let finished = null;
+  const draw = (live) => {
+    const status = running ? `<div class="tool-running">Running ${esc(running)}…</div>` : "";
+    target.innerHTML = earlier + renderAssistant(answer, live, verdict) + status + (live ? '<span class="cursor"></span>' : "");
+  };
   state.controller = new AbortController();
   try {
     const response = await fetch(`/api/chats/${state.current}/${action}`, {
@@ -976,11 +1253,26 @@ async function streamAnswer(action, body) {
         if (payload.error) throw new Error(payload.error);
         if (payload.delta) {
           answer += payload.delta;
-          target.innerHTML = render(answer) + '<span class="cursor"></span>';
+          draw(true);
+          if (state.pinned) toBottom(false);
+        } else if (payload.tool_call) {
+          const call = payload.tool_call;
+          if (typeof call.answer === "string") {
+            if (!(verdict && typeof verdict.answer === "string")) verdict = { answer: call.answer };
+          } else if (verdict === undefined) verdict = null;
+          running = call.final || call.error ? "" : call.name;
+          draw(true);
+        } else if (payload.tool_result) {
+          earlier += renderAssistant(answer, false, verdict ?? null) + resultHtml(payload.tool_result.content);
+          answer = "";
+          verdict = undefined;
+          running = "";
+          draw(true);
           if (state.pinned) toBottom(false);
         } else if (payload.done) {
           finished = payload;
-          target.innerHTML = render(answer);
+          running = "";
+          draw(false);
           node.querySelector(".body").insertAdjacentHTML("beforeend", `<div class="stamp">${esc(stampText(payload))}</div>`);
           $("speed-pill").hidden = false;
           $("speed-pill").innerHTML = `<b>${Math.round(payload.decode_tokens_per_second)}</b> tok/s · first token ${Math.round(payload.first_token_seconds * 1000)} ms`;
@@ -992,18 +1284,21 @@ async function streamAnswer(action, body) {
       }
     }
   } catch (error) {
-    if (error.name !== "AbortError") { target.innerHTML = render(answer) + `<p style="color:var(--danger)">${esc(error.message)}</p>`; }
-    else target.innerHTML = render(answer) + '<div class="stamp">stopped</div>';
+    running = "";
+    if (error.name !== "AbortError") { target.innerHTML = earlier + renderAssistant(answer, false, verdict) + `<p style="color:var(--danger)">${esc(error.message)}</p>`; }
+    else target.innerHTML = earlier + renderAssistant(answer, false, verdict) + '<div class="stamp">stopped</div>';
   } finally {
     setStreaming(false);
     state.controller = null;
-    if (answer.trim()) {
-      state.messages.push({
-        role: "assistant",
-        content: answer,
-        meta: finished,
-        dropped: finished ? finished.dropped_messages : 0,
-      });
+    try {
+      await syncMessages(finished);
+      if (finished) { drawThread(); if (state.pinned) toBottom(false); }
+    } catch (e) {
+      if (answer.trim()) {
+        const kept = { role: "assistant", content: answer, meta: finished, dropped: finished ? finished.dropped_messages : 0 };
+        if (verdict && typeof verdict.answer === "string") kept.answer = verdict.answer;
+        state.messages.push(kept);
+      }
     }
     await refreshList();
   }
@@ -1021,7 +1316,7 @@ function setStreaming(active) {
 
 async function regenerate() {
   if (state.streaming || !state.ready || !state.current) return;
-  while (state.messages.length && state.messages[state.messages.length - 1].role === "assistant") state.messages.pop();
+  while (state.messages.length && ["assistant", "tool"].includes(state.messages[state.messages.length - 1].role)) state.messages.pop();
   if (!state.messages.some((message) => message.role === "user")) return;
   drawThread();
   pin();
@@ -1050,11 +1345,10 @@ $("save-settings").onclick = (event) => {
   saveSettings();
 };
 $("reset-defaults").onclick = () => {
-  $("sys").value = RECOMMENDED.system;
-  $("temp").value = RECOMMENDED.temperature;
-  $("topk").value = RECOMMENDED.top_k;
-  $("maxtok").value = RECOMMENDED.max_tokens;
-  $("rep").value = RECOMMENDED.repetition_penalty;
+  const recommended = state.status && state.status.recommended;
+  if (!recommended) return;
+  $("sys").value = shownSystem(recommended.system);
+  for (const [name, id] of Object.entries(SETTING_FIELDS)) $(id).value = recommended[name];
 };
 $("menu-toggle").onclick = () => { $("sidebar").classList.toggle("open"); $("scrim").classList.toggle("show"); };
 $("scrim").onclick = closeSidebar;

@@ -11,9 +11,9 @@ from pathlib import Path
 
 from .paths import MODEL_FILE, TOKENIZER_FILE, user_models_dir
 
-DEFAULT_MODEL = "ivonar-nano"
-DEFAULT_TITLE = "Ivonar Nano"
-DEFAULT_SIZE_MB = 100
+DEFAULT_MODEL = "ivonar-mini"
+DEFAULT_TITLE = "Ivonar"
+DEFAULT_SIZE_MB = 550
 DEFAULT_OWNER = "Ivonar"
 CHECKSUM_FILE = "SHA256SUMS.txt"
 REQUIRED_FILES = (MODEL_FILE, TOKENIZER_FILE)
@@ -34,8 +34,6 @@ def _open(url: str, timeout: float):
 
 
 def published_checksums(repo: str, timeout: float = 30.0) -> dict[str, str]:
-    """The SHA-256 of every published file, empty when the release lists none."""
-
     try:
         with _open(file_url(repo, CHECKSUM_FILE), timeout) as response:
             text = response.read().decode("utf-8", errors="replace")
@@ -50,8 +48,6 @@ def published_checksums(repo: str, timeout: float = 30.0) -> dict[str, str]:
 
 
 def published_sizes(repo: str, timeout: float = 30.0) -> dict[str, int]:
-    """The size of every published file, empty when the listing is unavailable."""
-
     try:
         with _open(f"https://huggingface.co/api/models/{repo}/tree/main", timeout) as response:
             entries = json.loads(response.read().decode("utf-8"))
@@ -69,8 +65,6 @@ def file_sha256(path: Path) -> str:
 
 
 def download_file(url: str, destination: Path, expected: str | None, advance: Callable[[int], None]) -> None:
-    """Fetch ``url`` into ``destination``, refusing content that fails ``expected``."""
-
     temporary = destination.with_name(destination.name + ".part")
     digest = hashlib.sha256()
     try:
@@ -94,15 +88,6 @@ def pull_model(
     models_dir: Path | None = None,
     progress: Progress | None = None,
 ) -> Path:
-    """Download a release into ``<models_dir>/<name>`` and return that folder.
-
-    A new release is assembled in a hidden folder and renamed into place once
-    every required file matches its published checksum, so an interrupted
-    download never looks installed; a repeated pull keeps verified files and
-    fetches only what is missing. ``progress`` receives the file being fetched
-    and the bytes done and expected across the whole release.
-    """
-
     source = repo or f"{DEFAULT_OWNER}/{name}"
     base = Path(models_dir) if models_dir is not None else user_models_dir()
     target = base / name
@@ -153,13 +138,6 @@ class PullState:
 
 
 class PullJob:
-    """Downloads the default release and loads it in the background, one run at a time.
-
-    ``installed`` says whether a model is already on disk, in which case only
-    the load runs; ``load`` gets the downloaded folder, or None for a model
-    that was already there, and makes it available to the caller.
-    """
-
     ACTIVE = ("downloading", "loading")
 
     def __init__(
@@ -197,8 +175,6 @@ class PullJob:
             return asdict(self._state)
 
     def fail(self, error: str) -> None:
-        """Report a model that is on disk but could not be loaded, so the page can explain why."""
-
         with self._lock:
             if self._state.phase not in self.ACTIVE:
                 self._state = PullState(phase="error", name=self._name, error=error, failed="loading")

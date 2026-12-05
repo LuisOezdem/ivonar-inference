@@ -18,7 +18,7 @@ def test_config_rejects_other_architectures_and_experts() -> None:
         ModelConfig.from_payload(
             {
                 **CONTRACT,
-                "architecture_version": 2,
+                "architecture_version": 3,
                 "vocab_size": 10,
                 "seq_len": 4,
                 "hidden_dim": 4,
@@ -98,6 +98,9 @@ def _write_checkpoint(path: Path, config: ModelConfig, tokenizer_sha256: str | N
             "mla_latent_dim": config.latent_dim,
             "base_context": config.base_context,
             "final_context": config.final_context,
+            "architecture_version": config.architecture_version,
+            "mla_rope_keys": config.rope_keys,
+            "mtp_depth": config.draft_depth,
         },
         "model_state": tiny_state(config, seed=2),
         "lineup": "nano",

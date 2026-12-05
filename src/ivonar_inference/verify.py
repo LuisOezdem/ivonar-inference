@@ -5,7 +5,7 @@ from pathlib import Path
 
 import torch
 
-from .decoder import StaticDecoder, build_decoder
+from .decoder import DEFAULT_CACHE_MODE, StaticDecoder, build_decoder
 from .loader import load_model
 from .model import IvonarModel
 from .tokenizer import TernaryTokenizer, format_chat_messages, tokenizer_file_sha256
@@ -21,8 +21,6 @@ DEFAULT_ANSWER = (
 
 @dataclass(frozen=True)
 class DecoderCheck:
-    """How far the decoder's next-token predictions sit from the single-precision forward."""
-
     positions: int
     max_abs_diff: float
     mean_abs_diff: float
@@ -47,13 +45,6 @@ class DecoderCheck:
 
 @torch.no_grad()
 def check_decoder(reference: IvonarModel, decoder: StaticDecoder, ids: list[int], split: int) -> DecoderCheck:
-    """Teacher-force ``ids[split:]`` through both paths and compare their predictions.
-
-    The reference is the model's one-pass forward on its own device; the
-    decoder runs its prefill on ``ids[:split]`` and then one step per answer
-    token, which exercises the graph replay path when graphs are recorded.
-    """
-
     if not 0 < split < len(ids):
         raise ValueError("split must leave at least one token on each side")
     reference_logits = reference(torch.tensor([ids], device=reference.device))[0].float().cpu()[split - 1 : -1]
@@ -86,9 +77,8 @@ def verify_model(
     kernels: bool = True,
     question: str = DEFAULT_QUESTION,
     answer: str = DEFAULT_ANSWER,
+    cache_mode: str = DEFAULT_CACHE_MODE,
 ) -> DecoderCheck:
-    """Load the model twice, as the single-precision CPU reference and as the served decoder, and compare."""
-
     model_file = Path(model_path)
     tokenizer_file = Path(tokenizer_path) if tokenizer_path is not None else model_file.parent / "tokenizer.json"
     tokenizer = TernaryTokenizer.load(tokenizer_file)
@@ -99,8 +89,10 @@ def verify_model(
     reference = load_model(model_file, device="cpu", expected_tokenizer_sha256=expected).model
     on_gpu = torch.device(device).type == "cuda"
     served = load_model(model_file, device=device, expected_tokenizer_sha256=expected, materialize=not (kernels and on_gpu)).model
-    decoder, backend, _ = build_decoder(served, device, kernels=kernels)
+    decoder, backend, _ = build_decoder(served, device, kernels=kernels, cache_mode=cache_mode)
     captured = graph and torch.device(device).type == "cuda" and decoder.capture()
     label = f"{backend} kernels" if backend == "ternary" else "torch"
+    if backend == "ternary":
+        label += f", {getattr(decoder, 'cache_mode', 'full')} cache"
     label += ", CUDA graph" if captured else ", eager"
     return replace(check_decoder(reference, decoder, ids, len(prompt_ids)), backend=label)

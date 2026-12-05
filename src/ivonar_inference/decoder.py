@@ -16,6 +16,10 @@ from .model import IvonarModel
 from .quantization import TernaryLinear, quantized_linear, runtime_dtype
 
 
+CACHE_MODES = ("full", "latent", "latent8")
+DEFAULT_CACHE_MODE = "latent8"
+
+
 def _default_attention_lengths(max_len: int) -> tuple[int, ...]:
     lengths = []
     length = 512
@@ -119,6 +123,7 @@ class StaticDecoder:
         self.top_k = torch.full((1,), self.max_top_k, dtype=torch.int64, device=self.device)
         self.ranks = torch.arange(self.max_top_k, device=self.device)
         self.seen = torch.zeros(self.batch_size, int(model.config.vocab_size), dtype=torch.bool, device=self.device)
+        self.invalid = torch.zeros(1, dtype=torch.bool, device=self.device)
         with torch.no_grad():
             for index, block in enumerate(model.blocks):
                 mixer = block.mixer
@@ -167,24 +172,30 @@ class StaticDecoder:
             ),
         }
 
+    def _cache_rows(self) -> int:
+        return self.max_len
+
     def _prepare_attention(self, index: int, mixer: LatentAttention) -> None:
-        shape = (self.batch_size, mixer.num_heads, self.max_len, mixer.head_dim)
+        shape = (self.batch_size, mixer.num_heads, self._cache_rows(), mixer.head_dim)
         self.attention_caches[index] = (
             torch.zeros(shape, dtype=self.cache_dtype, device=self.device),
             torch.zeros(shape, dtype=self.cache_dtype, device=self.device),
         )
         self.attention_scales[index] = 1.0 / math.sqrt(mixer.head_dim)
-        unit = torch.zeros(1, self.max_len, 1, mixer.rope_dim, dtype=torch.float32, device=self.device)
-        unit[..., 0::2] = 1.0
-        rotated = mixer.rope.rotate(unit, offset=0).reshape(self.max_len, mixer.rope_dim // 2, 2).contiguous()
-        identity = torch.ones(self.max_len, mixer.nope_dim // 2, dtype=torch.complex64, device=self.device)
-        self.rope_tables[index] = torch.cat((identity, torch.view_as_complex(rotated)), dim=-1)
+        self.rope_tables[index] = self._rope_table(mixer)
         fused_in = self._fuse((mixer.q_proj, mixer.kv_down_proj, mixer.k_rope_proj))
         if fused_in is not None:
             self.attention_in_projections[index] = fused_in
         fused_up = self._fuse((mixer.k_nope_up_proj, mixer.v_up_proj))
         if fused_up is not None:
             self.attention_up_projections[index] = fused_up
+
+    def _rope_table(self, mixer: LatentAttention) -> Tensor:
+        unit = torch.zeros(1, self.max_len, 1, mixer.rope_dim, dtype=torch.float32, device=self.device)
+        unit[..., 0::2] = 1.0
+        rotated = mixer.rope.rotate(unit, offset=0).reshape(self.max_len, mixer.rope_dim // 2, 2).contiguous()
+        identity = torch.ones(self.max_len, mixer.nope_dim // 2, dtype=torch.complex64, device=self.device)
+        return torch.cat((identity, torch.view_as_complex(rotated)), dim=-1)
 
     def _prepare_ffn(self, index: int, ffn: nn.Module) -> None:
         fused = self._fuse((ffn.gate_proj, ffn.up_proj))
@@ -193,8 +204,6 @@ class StaticDecoder:
 
     @torch.no_grad()
     def prefill(self, input_ids: Tensor) -> Tensor:
-        """Run the prompt through the parallel path and load the buffers from its states."""
-
         if input_ids.ndim != 2 or input_ids.shape[0] != self.batch_size:
             raise ValueError(f"input_ids must have shape [{self.batch_size}, seq_len]")
         length = int(input_ids.shape[1])
@@ -214,16 +223,14 @@ class StaticDecoder:
                 v = mixer.v_up_proj(latent).reshape(self.batch_size, length, mixer.num_heads, mixer.head_dim)
                 k = torch.cat((k_nope, mixer.rope.rotate(k_rope, offset=0)), dim=-1)
                 k_cache, v_cache = self.attention_caches[index]
-                k_cache[:, :, :length].copy_(k.permute(0, 2, 1, 3))
-                v_cache[:, :, :length].copy_(v.permute(0, 2, 1, 3))
+                k_cache[:, :, :length].copy_(_cache_values(k.permute(0, 2, 1, 3), k_cache.dtype))
+                v_cache[:, :, :length].copy_(_cache_values(v.permute(0, 2, 1, 3), v_cache.dtype))
         self.position.fill_(length)
         self.host_position = length
         self.logits.copy_(logits.to(dtype=torch.float32))
         return self.logits
 
     def attention_length(self, position: int) -> int:
-        """The cache bucket a step at ``position`` attends over."""
-
         for length in self.attention_lengths:
             if position < length:
                 return length
@@ -276,7 +283,7 @@ class StaticDecoder:
         else:
             q_full, latent, k_rope_full = mixer.q_proj(h), mixer.kv_down_proj(h), mixer.k_rope_proj(h)
         q = q_full.reshape(batch_size, 1, heads, mixer.head_dim)
-        k_rope = k_rope_full.reshape(batch_size, 1, heads, mixer.rope_dim)
+        k_rope = mixer.rope_keys_per_head(k_rope_full.reshape(batch_size, 1, mixer.rope_keys, mixer.rope_dim))
         fused_up = self.attention_up_projections.get(index)
         if fused_up is not None:
             k_nope_full, v_full = fused_up(latent)
@@ -288,10 +295,13 @@ class StaticDecoder:
         k_new = self._rotate(torch.cat((k_nope, k_rope), dim=-1), rotation)
         q_new = self._rotate(q, rotation)
         k_cache, v_cache = self.attention_caches[index]
-        k_cache.index_copy_(2, self.position, k_new.permute(0, 2, 1, 3).to(dtype=k_cache.dtype))
-        v_cache.index_copy_(2, self.position, v.permute(0, 2, 1, 3).to(dtype=v_cache.dtype))
-        q_heads = (q_new.permute(0, 2, 1, 3) * self.attention_scales[index]).to(dtype=k_cache.dtype)
-        scores = torch.matmul(q_heads, k_cache[:, :, :length].transpose(-1, -2))
+        k_cache.index_copy_(2, self.position, _cache_values(k_new.permute(0, 2, 1, 3), k_cache.dtype))
+        v_cache.index_copy_(2, self.position, _cache_values(v.permute(0, 2, 1, 3), v_cache.dtype))
+        q_heads = q_new.permute(0, 2, 1, 3) * self.attention_scales[index]
+        if k_cache.dtype == torch.float16:
+            scores = _half_scores(q_heads, k_cache[:, :, :length])
+        else:
+            scores = torch.matmul(q_heads.to(dtype=k_cache.dtype), k_cache[:, :, :length].transpose(-1, -2))
         probs = torch.softmax(scores.masked_fill(invalid, float("-inf")), dim=-1, dtype=torch.float32)
         y = torch.matmul(probs.to(dtype=v_cache.dtype), v_cache[:, :, :length]).to(dtype=q.dtype)
         return mixer.out_proj(y.permute(0, 2, 1, 3).reshape(batch_size, mixer.hidden_dim))
@@ -322,7 +332,10 @@ class StaticDecoder:
             self._sample()
 
     def _sample(self) -> None:
-        scores = self.logits / self.temperature
+        finite = torch.isfinite(self.logits)
+        self.invalid.logical_or_(~finite.all())
+        logits = torch.where(finite, self.logits, self.unit.neg())
+        scores = logits / self.temperature
         multiplier = torch.where(scores > 0, self.inverse_penalty, self.penalty)
         scores = scores * torch.where(self.seen, multiplier, self.unit)
         values, indices = torch.topk(scores, self.max_top_k, dim=-1)
@@ -339,12 +352,6 @@ class StaticDecoder:
         repetition_penalty: float = 1.0,
         penalized_ids: Iterable[int] = (),
     ) -> None:
-        """Set the sampling rule for the answer that starts now.
-
-        ``penalized_ids`` start out penalized, which is how the caller keeps an
-        answer from repeating the one before it word for word.
-        """
-
         if not self.sampling:
             raise RuntimeError("this decoder was created without sampling")
         if temperature <= 0 or repetition_penalty <= 0:
@@ -355,6 +362,7 @@ class StaticDecoder:
         self.inverse_penalty.fill_(1.0 / float(repetition_penalty))
         self.top_k.fill_(effective)
         self.seen.zero_()
+        self.invalid.zero_()
         seeds = [int(token) for token in penalized_ids if 0 <= int(token) < self.seen.shape[1]]
         if seeds:
             index = torch.tensor(sorted(set(seeds)), dtype=torch.int64, device=self.device)
@@ -362,26 +370,29 @@ class StaticDecoder:
 
     @torch.no_grad()
     def sample(self) -> int:
-        """Sample from the logits the last prefill or step produced."""
-
         if not self.sampling:
             raise RuntimeError("this decoder was created without sampling")
         self._sample()
-        return int(self.token[0])
+        return self._sampled_token()
 
     @torch.no_grad()
     def advance(self) -> int:
-        """Feed the sampled token, run one step and return the token sampled from it."""
-
         if not self.sampling:
             raise RuntimeError("this decoder was created without sampling")
         self._run_step()
-        return int(self.token[0])
+        return self._sampled_token()
+
+    def _sampled_token(self) -> int:
+        token = int(self.token[0])
+        if bool(self.invalid[0]):
+            raise RuntimeError(
+                f"the decoder produced non-finite logits on {self.device}; the answer stops here. "
+                "Restarting without --no-kernels uses the ternary kernels."
+            )
+        return token
 
     @torch.no_grad()
     def advance_many(self, count: int) -> list[int]:
-        """Produce ``count`` tokens, each fed back into the next step."""
-
         return [self.advance() for _ in range(count)]
 
     def _run_step(self) -> None:
@@ -395,14 +406,10 @@ class StaticDecoder:
 
     @property
     def graph(self) -> torch.cuda.CUDAGraph | None:
-        """The graph for the full capacity, or None while the decoder runs eagerly."""
-
         return self.graphs.get(self.max_len)
 
     @torch.no_grad()
     def capture(self, warmup_steps: int = 2) -> bool:
-        """Record the decode step as one CUDA graph per attention bucket; False where capture is unavailable."""
-
         if self.device.type != "cuda" or not torch.cuda.is_available():
             return False
         saved_position = int(self.position)
@@ -437,8 +444,6 @@ class StaticDecoder:
 
     @torch.no_grad()
     def self_check(self) -> None:
-        """Run a few tokens through the decoder, so a device that cannot run it fails while loading."""
-
         vocab = int(self.model.config.vocab_size)
         ids = torch.randint(2, vocab, (self.batch_size, 4), generator=torch.Generator().manual_seed(0))
         prefilled = bool(torch.isfinite(self.prefill(ids)).all())
@@ -450,8 +455,6 @@ class StaticDecoder:
 
     @torch.no_grad()
     def step(self, token: Tensor) -> Tensor:
-        """Feed one token per batch row and return the next logits."""
-
         if token.ndim == 2:
             token = token[:, 0]
         if token.shape != (self.batch_size,):
@@ -464,6 +467,24 @@ class StaticDecoder:
         self.position.zero_()
         self.host_position = 0
         self.seen.zero_()
+        self.invalid.zero_()
+
+
+_HALF_MAX = 65504.0
+
+
+def _cache_values(values: Tensor, dtype: torch.dtype) -> Tensor:
+    if dtype == torch.float16:
+        return values.clamp(-_HALF_MAX, _HALF_MAX).to(dtype=dtype)
+    return values.to(dtype=dtype)
+
+
+def _half_scores(q: Tensor, k: Tensor) -> Tensor:
+    head_dim = int(q.shape[-1])
+    bound = q.detach().abs().amax(dim=-1, keepdim=True).float().mul_(head_dim).clamp_min_(1e-30)
+    shift = torch.exp2(torch.ceil(torch.log2(bound)))
+    scores = torch.matmul((q.float() / shift).to(dtype=torch.float16), k.transpose(-1, -2))
+    return scores.float() * shift
 
 
 def _ensure_torch_weights(model: IvonarModel, device: torch.device) -> None:
@@ -482,14 +503,16 @@ def build_decoder(
     sampling: bool = False,
     max_top_k: int = 256,
     kernels: bool = True,
+    speculative: bool = True,
+    cache_mode: str = DEFAULT_CACHE_MODE,
 ) -> tuple[StaticDecoder, str, str | None]:
-    """The decoder the engine serves: ternary CUDA kernels where they compile, the torch step otherwise."""
-
+    if cache_mode not in CACHE_MODES:
+        raise ValueError(f"cache_mode must be one of: {', '.join(CACHE_MODES)}")
     target = torch.device(device)
     note = None
     if kernels and target.type == "cuda":
         try:
-            decoder, note = _kernel_decoder(model, target, sampling, max_top_k)
+            decoder, note = _kernel_decoder(model, target, sampling, max_top_k, speculative, cache_mode)
             return decoder, "ternary", note
         except Exception as exc:
             note = f"ternary kernels unavailable, using the torch decoder: {exc}"
@@ -498,7 +521,8 @@ def build_decoder(
     _ensure_torch_weights(model, target)
     if kernels and target.type == "cpu":
         try:
-            return _cpu_decoder(model, sampling, max_top_k), "ternary", None
+            decoder = _cpu_decoder(model, sampling, max_top_k, speculative)
+            return decoder, "ternary", decoder.speculation_note
         except Exception as exc:
             note = f"ternary CPU kernels unavailable, using the torch decoder: {exc}"
     decoder = StaticDecoder(model, device=target, sampling=sampling, max_top_k=max_top_k)
@@ -507,23 +531,35 @@ def build_decoder(
     return decoder, "torch", note
 
 
-def _cpu_decoder(model: IvonarModel, sampling: bool, max_top_k: int) -> StaticDecoder:
+def _cpu_decoder(model: IvonarModel, sampling: bool, max_top_k: int, speculative: bool = True) -> StaticDecoder:
     from .cpu_decoder import CpuDecoder
 
-    decoder = CpuDecoder(model, sampling=sampling, max_top_k=max_top_k)
+    decoder = CpuDecoder(model, sampling=sampling, max_top_k=max_top_k, speculative=speculative)
     decoder.self_check()
     return decoder
 
 
 def _kernel_decoder(
-    model: IvonarModel, target: torch.device, sampling: bool, max_top_k: int
+    model: IvonarModel,
+    target: torch.device,
+    sampling: bool,
+    max_top_k: int,
+    speculative: bool = True,
+    cache_mode: str = DEFAULT_CACHE_MODE,
 ) -> tuple[StaticDecoder, str | None]:
     from .kernel_decoder import KernelDecoder
 
-    decoder = KernelDecoder(model, device=target, sampling=sampling, max_top_k=max_top_k)
-    note = None
+    decoder = KernelDecoder(
+        model, device=target, sampling=sampling, max_top_k=max_top_k, speculative=speculative, cache_mode=cache_mode
+    )
+    notes = []
     if not decoder.tile_prefill:
-        _ensure_torch_weights(model, target)
-        note = "tile prefill does not support this model shape, prompts run through the torch path"
+        if decoder.cache_mode in ("latent", "latent8"):
+            notes.append("tile prefill does not fit this GPU, prompts run through single decode steps")
+        else:
+            _ensure_torch_weights(model, target)
+            notes.append("tile prefill does not support this model shape, prompts run through the torch path")
     decoder.self_check()
-    return decoder, note
+    if decoder.speculation_note:
+        notes.append(decoder.speculation_note)
+    return decoder, "; ".join(notes) or None

@@ -217,7 +217,8 @@ def test_benchmark_reports_prefill_and_decode(tmp_path: Path) -> None:
     assert result.prompt_tokens > 0
     assert 1 <= result.step_tokens <= 4
     assert result.step_tokens_per_second > 0
-    assert len(result.lines()) == 3
+    assert len(result.lines()) == 4
+    assert result.lines()[-1].startswith("device: cpu")
 
 
 @cuda

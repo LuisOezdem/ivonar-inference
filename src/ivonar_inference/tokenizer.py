@@ -31,34 +31,37 @@ _RESERVED_LITERAL_PATTERN = re.compile(
 
 
 def sanitize_content(text: str) -> str:
-    """Neutralize reserved marker literals inside untrusted content.
-
-    Reserved markers are atomic tokens, so content that contains the literal
-    text of one would otherwise encode to the genuine structural id. Rewriting
-    the literal to a bracketed form keeps the text readable while removing
-    every byte sequence the tokenizer treats as a marker.
-    """
-
     return _RESERVED_LITERAL_PATTERN.sub(lambda match: f"[{match.group(0)[2:-2]}]", str(text))
 
 
-def format_chat_messages(messages: Sequence[Mapping[str, str]]) -> str:
-    """Render a conversation in the chat format the model trained on.
+_THINK_TAG_PATTERN = re.compile(r"</?think>", re.IGNORECASE)
 
-    An optional system message comes first, user and assistant turns follow,
-    the last message must be from the user, and the prompt ends with the
-    opening of the assistant turn the model is asked to write.
-    """
 
+def render_reasoning_delimiters(text: str) -> str:
+    return _THINK_TAG_PATTERN.sub(lambda match: THINK_CLOSE if match.group(0).startswith("</") else THINK_OPEN, text)
+
+
+def literal_reasoning_delimiters(text: str) -> str:
+    return text.replace(THINK_OPEN, "<think>").replace(THINK_CLOSE, "</think>")
+
+
+def format_chat_messages(
+    messages: Sequence[Mapping[str, str]],
+    tools: Sequence[str] = (),
+    prefix: str = "",
+) -> str:
     if not messages:
         raise ValueError("chat messages cannot be empty")
+    tool_block = sanitize_content("XML tools:\n" + "\n".join(tools)) if tools else ""
     parts: list[str] = []
     for index, message in enumerate(messages):
         role = str(message.get("role", "")).strip().lower()
-        content = sanitize_content(str(message.get("content", ""))).strip()
+        content = render_reasoning_delimiters(sanitize_content(str(message.get("content", "") or ""))).strip()
         if role == "system":
             if index != 0:
                 raise ValueError("a system message must come first")
+            if tool_block:
+                content = f"{content}\n\n{tool_block}" if content else tool_block
             if content:
                 parts.append(f"{IM_START}{ROLE_SYSTEM}{content}{IM_END}")
         elif role == "user":
@@ -67,11 +70,15 @@ def format_chat_messages(messages: Sequence[Mapping[str, str]]) -> str:
             parts.append(f"{IM_START}{ROLE_USER}{content}{IM_END}")
         elif role == "assistant":
             parts.append(f"{IM_START}{ROLE_ASSISTANT}{content}{IM_END}")
+        elif role == "tool":
+            parts.append(f"{IM_START}{TOOL_CALL}{content}{IM_END}")
         else:
             raise ValueError(f"unsupported chat role: {role!r}")
-    if str(messages[-1].get("role", "")).strip().lower() != "user":
-        raise ValueError("the last chat message must come from the user")
-    parts.append(f"{IM_START}{ROLE_ASSISTANT}")
+    if tool_block and str(messages[0].get("role", "")).strip().lower() != "system":
+        parts.insert(0, f"{IM_START}{ROLE_SYSTEM}{tool_block}{IM_END}")
+    if str(messages[-1].get("role", "")).strip().lower() not in {"user", "tool"}:
+        raise ValueError("the last chat message must come from the user or a tool")
+    parts.append(f"{IM_START}{ROLE_ASSISTANT}{render_reasoning_delimiters(sanitize_content(prefix))}")
     return "".join(parts)
 
 
@@ -84,8 +91,6 @@ def tokenizer_file_sha256(path: str | Path, block_size: int = 4 * 1024 * 1024) -
 
 
 class TernaryTokenizer:
-    """The Ivonar byte-level BPE tokenizer, loaded from its tokenizer.json."""
-
     pad_token = "<|pad|>"
     endoftext_token = "<|endoftext|>"
     reserved_tokens = (pad_token, endoftext_token, *CHAT_SPECIAL_TOKENS)
@@ -120,6 +125,10 @@ class TernaryTokenizer:
     def encode(self, text: str) -> list[int]:
         if not isinstance(text, str):
             raise TypeError("TernaryTokenizer.encode expects a string")
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            text = text.encode("utf-8", "replace").decode("utf-8")
         if self._hf_tokenizer is not None:
             encoded = self._hf_tokenizer.encode(text, add_special_tokens=False)
             return [int(idx) for idx in encoded.ids]

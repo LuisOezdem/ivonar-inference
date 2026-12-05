@@ -19,9 +19,9 @@ def client(engine: Engine) -> TestClient:
 def test_health_and_models(client: TestClient) -> None:
     health = client.get("/health").json()
     assert health["status"] == "ok"
-    assert health["model"] == "ivonar-nano"
+    assert health["model"] == "ivonar-mini"
     models = client.get("/v1/models").json()
-    assert models["data"][0]["id"] == "ivonar-nano"
+    assert models["data"][0]["id"] == "ivonar-mini"
 
 
 def test_index_serves_the_chat_page(client: TestClient) -> None:
@@ -33,7 +33,7 @@ def test_index_serves_the_chat_page(client: TestClient) -> None:
 def test_chat_completion_without_streaming(client: TestClient) -> None:
     response = client.post(
         "/v1/chat/completions",
-        json={"model": "ivonar-nano", "messages": [{"role": "user", "content": "Where is Paris?"}]},
+        json={"model": "ivonar-mini", "messages": [{"role": "user", "content": "Where is Paris?"}]},
     )
     assert response.status_code == 200
     payload = response.json()

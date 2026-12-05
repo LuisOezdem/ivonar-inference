@@ -15,8 +15,6 @@ _tokenizer_checks: dict[Path, tuple[tuple[int, int], bool]] = {}
 
 
 def ivonar_home() -> Path:
-    """Where Ivonar keeps downloaded models, chats and compiled kernels; ``IVONAR_HOME`` moves it."""
-
     configured = os.environ.get("IVONAR_HOME", "").strip()
     return Path(configured).expanduser() if configured else Path.home() / ".ivonar"
 
@@ -26,8 +24,6 @@ def user_models_dir() -> Path:
 
 
 def source_checkout() -> Path | None:
-    """The repository this copy of Ivonar runs from, or None for an installed package."""
-
     root = Path(__file__).resolve().parents[2]
     try:
         project = (root / "pyproject.toml").read_text(encoding="utf-8")
@@ -37,8 +33,6 @@ def source_checkout() -> Path | None:
 
 
 def model_roots(root: Path | None = None) -> list[Path]:
-    """The folders searched for models: ``models/`` in the working directory, in the checkout, then the user folder."""
-
     candidates = [(Path.cwd() if root is None else Path(root)) / MODELS_DIR]
     checkout = source_checkout()
     if checkout is not None:
@@ -94,8 +88,6 @@ def _finished_tokenizer(path: Path) -> bool:
 
 
 def is_complete(model_file: Path) -> bool:
-    """Whether a model is fully on disk, so a folder still being copied in is not picked up yet."""
-
     return _finished_checkpoint(model_file) and _finished_tokenizer(model_file.parent / TOKENIZER_FILE)
 
 
@@ -114,8 +106,6 @@ def _models_in(base: Path) -> list[Path]:
 
 
 def available_models(root: Path | None = None) -> list[Path]:
-    """Model files found in the model folders, one per subfolder; a name found twice keeps its first copy."""
-
     found: list[Path] = []
     names: set[str] = set()
     for base in model_roots(root):
@@ -127,9 +117,11 @@ def available_models(root: Path | None = None) -> list[Path]:
     return found
 
 
-def model_name(path: Path, root: Path | None = None) -> str:
-    """The name ``--model`` accepts for a model file found in a model folder."""
+def preferred_model(found: list[Path], root: Path | None = None) -> Path:
+    return next((path for path in found if "mini" in model_name(path, root).lower()), found[0])
 
+
+def model_name(path: Path, root: Path | None = None) -> str:
     parent = Path(path).parent
     for base in model_roots(root):
         try:
@@ -141,18 +133,10 @@ def model_name(path: Path, root: Path | None = None) -> str:
 
 
 def resolve_model_path(spec: str | Path | None, root: Path | None = None) -> Path:
-    """Turn what the user gave into a model file.
-
-    ``spec`` may be a model file, a folder holding one, or the name of a
-    subfolder of a model folder. Without ``spec`` the first model found is
-    taken; both the server and the terminal chat can switch to any of the
-    others while they run, so several models are not an error.
-    """
-
     if spec is None or str(spec).strip() == "":
         found = available_models(root)
         if found:
-            return found[0]
+            return preferred_model(found, root)
         raise FileNotFoundError(
             "no model is installed yet; start 'ivonar serve' and click Download, "
             "type /download in 'ivonar chat', or run 'ivonar pull'"

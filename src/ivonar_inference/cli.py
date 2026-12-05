@@ -1,20 +1,25 @@
 from __future__ import annotations
 
 import argparse
+import json
 import socket
 import sys
 import threading
 import time
 import urllib.request
 import webbrowser
+from dataclasses import replace
 from pathlib import Path
 
 from .bench import DEFAULT_PROMPT
+from .clock import fill_date
+from .decoder import CACHE_MODES, DEFAULT_CACHE_MODE
 from .download import DEFAULT_MODEL, DEFAULT_SIZE_MB, DEFAULT_TITLE, PullJob, pull_model
-from .engine import Engine, GenerationSettings
+from .engine import MINI_DEFAULTS, Engine, GenerationSettings, ToolCallsEvent, ToolResultEvent
 from .loader import pick_device, resolve_device
 from .paths import available_models, ivonar_home, resolve_model_path, user_models_dir
-from .registry import DEFAULT_SYSTEM, ModelRegistry
+from .registry import ModelRegistry
+from .tools import ToolConfig, Toolbox, VisibleText
 
 PORT_ATTEMPTS = 20
 
@@ -23,7 +28,7 @@ def _add_model_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--model",
         help="Model file, a folder holding one, or the name of an installed model. "
-        "Without it the first installed model is used.",
+        "Without it an installed Ivonar Mini is used, otherwise the first installed model.",
     )
     parser.add_argument("--tokenizer", help="tokenizer.json; defaults to the file next to the model.")
     parser.add_argument("--device", default="auto", help="auto, cpu or cuda.")
@@ -38,40 +43,128 @@ def _add_model_arguments(parser: argparse.ArgumentParser) -> None:
         help="Use the torch decoder instead of the ternary CUDA kernels.",
     )
     parser.add_argument(
-        "--system",
-        default=DEFAULT_SYSTEM,
-        help="System message placed before every conversation. Pass an empty string to send none.",
+        "--no-speculation",
+        action="store_true",
+        help="Decode one token per step even where the model's draft head could speculate.",
     )
-    parser.add_argument("--max-tokens", type=int, default=512)
-    parser.add_argument("--temperature", type=float, default=0.5)
-    parser.add_argument("--top-k", type=int, default=40)
-    parser.add_argument("--repetition-penalty", type=float, default=1.15)
+    _add_cache_argument(parser)
+    parser.add_argument(
+        "--system",
+        default=None,
+        help="System message placed before every conversation. Pass an empty string to send none. "
+        "The default names the model and ends with the current date and time.",
+    )
+    parser.add_argument(
+        "--no-date",
+        action="store_true",
+        help="Leave the line with the current date and time out of the default system message.",
+    )
+    generic = GenerationSettings()
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help=f"Answer tokens (default {MINI_DEFAULTS.max_tokens} for Ivonar Mini, {generic.max_tokens} for other models).",
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help=f"Sampling temperature (default {MINI_DEFAULTS.temperature} for Ivonar Mini, {generic.temperature} for other models).",
+    )
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=None,
+        help=f"Sample from the k likeliest tokens (default {MINI_DEFAULTS.top_k} for Ivonar Mini, which answers "
+        f"greedily so the temperature has no effect until top-k is raised; {generic.top_k} for other models).",
+    )
+    parser.add_argument(
+        "--repetition-penalty",
+        type=float,
+        default=None,
+        help=f"Default {MINI_DEFAULTS.repetition_penalty} for Ivonar Mini, {generic.repetition_penalty} for other models.",
+    )
+    parser.add_argument(
+        "--no-repeat-ngram",
+        type=int,
+        default=None,
+        help="Forbid any run of this many tokens from appearing twice in an answer; 0, the default, turns it off.",
+    )
+
+
+def _add_tool_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--no-calculator", action="store_true", help="Do not offer the calculator tool to the model.")
+    parser.add_argument(
+        "--no-datetime",
+        action="store_true",
+        help="Do not offer the get_current_datetime tool to the model.",
+    )
+    parser.add_argument(
+        "--max-tool-rounds",
+        type=_rounds,
+        default=ToolConfig.max_rounds,
+        help=f"Rounds of tool calls one answer may run before it must answer (default {ToolConfig.max_rounds}).",
+    )
+
+
+def _tool_config(args: argparse.Namespace) -> ToolConfig:
+    return ToolConfig(calculator=not args.no_calculator, clock=not args.no_datetime, max_rounds=args.max_tool_rounds)
+
+
+def _print_tools(tools: ToolConfig) -> None:
+    enabled = ", ".join(tools.enabled()) or "none"
+    print(f"[INFO] Tools: {enabled}", flush=True)
+
+
+def _rounds(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("the number of tool rounds cannot be negative")
+    return value
+
+
+def _add_cache_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--cache-mode",
+        choices=CACHE_MODES,
+        default=DEFAULT_CACHE_MODE,
+        help="What the GPU kernels cache per position: latent keeps the INT8 latent and the float16 rotary keys, "
+        "latent8 also keeps the rotary keys as INT8 codes with float16 group scales, "
+        "full keeps every head's key and value.",
+    )
+
+
+_SETTING_FLAGS = {
+    "max_tokens": "max_tokens",
+    "temperature": "temperature",
+    "top_k": "top_k",
+    "repetition_penalty": "repetition_penalty",
+    "no_repeat_ngram_size": "no_repeat_ngram",
+}
+
+
+def _given_settings(args: argparse.Namespace) -> dict[str, object]:
+    values = {name: getattr(args, flag, None) for name, flag in _SETTING_FLAGS.items()}
+    return {name: value for name, value in values.items() if value is not None}
 
 
 def _settings(args: argparse.Namespace) -> GenerationSettings:
-    return GenerationSettings(
-        max_tokens=args.max_tokens,
-        temperature=args.temperature,
-        top_k=args.top_k,
-        repetition_penalty=args.repetition_penalty,
-    )
+    return replace(GenerationSettings(), **_given_settings(args))
 
 
 def _registry(args: argparse.Namespace) -> tuple[ModelRegistry, str | None]:
-    """A registry with the requested model loaded, or empty when nothing is installed yet.
-
-    When the first installed model cannot be loaded the registry stays empty
-    and the reason comes back as the second value; a model named with
-    ``--model`` that fails raises instead.
-    """
-
     device, note = pick_device(args.device)
     registry = ModelRegistry(
         device=device,
         graph=not args.no_graph,
         defaults=_settings(args),
+        chosen=_given_settings(args),
         system=args.system,
         kernels=not args.no_kernels,
+        speculative=not getattr(args, "no_speculation", False),
+        cache_mode=getattr(args, "cache_mode", DEFAULT_CACHE_MODE),
+        date=not getattr(args, "no_date", False),
     )
     if note:
         registry.notes.append(note)
@@ -96,11 +189,14 @@ def _report(registry: ModelRegistry) -> None:
         print(f"[WARN] {note}", flush=True)
     print(
         f"[INFO] {registry.current}: stage={info.stage} step={info.step} context={info.context_tokens} "
-        f"device={info.device} backend={info.backend} graph={info.graph}",
+        f"device={info.device} backend={info.backend} graph={info.graph} speculative={info.speculative} "
+        f"cache={info.cache_mode}",
         flush=True,
     )
     for note in info.notes:
         print(f"[WARN] {note}", flush=True)
+    if info.cache_note:
+        print(f"[INFO] {info.cache_note}", flush=True)
     others = [entry.name for entry in registry.entries() if not entry.loaded]
     if others:
         print(f"[INFO] also installed: {', '.join(others)} (switch with /model, or in the app)", flush=True)
@@ -108,7 +204,8 @@ def _report(registry: ModelRegistry) -> None:
 
 def _download(name: str = DEFAULT_MODEL, repo: str | None = None) -> Path:
     live = sys.stdout.isatty()
-    print(f"[INFO] Downloading {name} from Hugging Face into {user_models_dir()}", flush=True)
+    shown = DEFAULT_TITLE if name == DEFAULT_MODEL and repo is None else name
+    print(f"[INFO] Downloading {shown} from Hugging Face into {user_models_dir()}", flush=True)
 
     fetched = False
 
@@ -163,13 +260,16 @@ def _serve(args: argparse.Namespace) -> int:
     from .server import create_app
     from .store import ChatStore
 
+    tools = _tool_config(args)
     registry, failure = _registry(args)
     store = ChatStore(args.data_dir)
     pull = PullJob(installed=registry.installed, load=registry.load_first)
     if failure:
         print(f"[WARN] The installed model could not be loaded: {failure}", flush=True)
         pull.fail(failure)
-    app = create_app(registry.engine, default_system=registry.system, store=store, registry=registry, pull=pull)
+    app = create_app(
+        registry.engine, default_system=registry.system, store=store, registry=registry, pull=pull, tools=tools
+    )
     port = _free_port(args.host, args.port)
     shown = "127.0.0.1" if args.host in {"0.0.0.0", "::"} else args.host
     url = f"http://{shown}:{port}/"
@@ -181,6 +281,7 @@ def _serve(args: argparse.Namespace) -> int:
             f"(about {DEFAULT_SIZE_MB} MB)",
             flush=True,
         )
+    _print_tools(tools)
     print(f"[INFO] Ivonar is running at {url} (API under /v1, chats in {store.root}); press Ctrl+C to stop", flush=True)
     if not args.no_browser:
         _open_when_ready(url)
@@ -194,7 +295,7 @@ _HELP = """commands:
   /system [text]     show or set the system message, /system off removes it
   /models            list the installed models
   /model <name>      switch to another model
-  /set k=v ...       change temperature, top_k, max_tokens, repetition_penalty
+  /set k=v ...       change temperature, top_k, max_tokens, repetition_penalty, no_repeat_ngram_size
   /stats             show the current settings
   /exit              quit"""
 
@@ -204,7 +305,13 @@ _SETUP_HELP = f"""commands:
 
 
 def _apply_set(engine: Engine, assignments: list[str]) -> str:
-    fields = {"temperature": float, "top_k": int, "max_tokens": int, "repetition_penalty": float}
+    fields = {
+        "temperature": float,
+        "top_k": int,
+        "max_tokens": int,
+        "repetition_penalty": float,
+        "no_repeat_ngram_size": int,
+    }
     values = {}
     for item in assignments:
         key, _, raw = item.partition("=")
@@ -231,6 +338,7 @@ def vars_of(settings: GenerationSettings) -> dict[str, object]:
         "top_k": settings.top_k,
         "repetition_penalty": settings.repetition_penalty,
         "stop": settings.stop,
+        "no_repeat_ngram_size": settings.no_repeat_ngram_size,
     }
 
 
@@ -238,13 +346,26 @@ def _settings_line(engine: Engine) -> str:
     settings = engine.defaults
     return (
         f"max_tokens={settings.max_tokens} temperature={settings.temperature} "
-        f"top_k={settings.top_k} repetition_penalty={settings.repetition_penalty}"
+        f"top_k={settings.top_k} repetition_penalty={settings.repetition_penalty} "
+        f"no_repeat_ngram_size={settings.no_repeat_ngram_size}"
     )
+
+
+def _repair_input(text: str) -> str:
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        raw = text.encode("utf-8", "surrogateescape")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", "replace")
 
 
 def _read_line() -> str | None:
     try:
-        return input("\nuser> ").strip()
+        return _repair_input(input("\nuser> ")).strip()
     except (EOFError, KeyboardInterrupt):
         print(flush=True)
         return None
@@ -262,12 +383,6 @@ def _load_model(registry: ModelRegistry, folder: Path | None = None) -> bool:
 
 
 def _setup_chat(registry: ModelRegistry) -> tuple[bool, str | None]:
-    """Wait for a model: downloaded with /download or copied into the model folder.
-
-    Returns whether one is loaded, and a message typed meanwhile that should
-    become the first question.
-    """
-
     print(
         f"[INFO] No model is installed yet. Type /download to get {DEFAULT_TITLE} "
         f"(about {DEFAULT_SIZE_MB} MB), or copy a model folder into {user_models_dir()}.",
@@ -297,7 +412,46 @@ def _setup_chat(registry: ModelRegistry) -> tuple[bool, str | None]:
             print(f"[INFO] There is no model yet; type /download, or copy a model folder into {user_models_dir()}.", flush=True)
 
 
+def _fits(engine: Engine, messages: list[dict[str, str]], toolbox: Toolbox) -> bool:
+    try:
+        engine.fit_messages(
+            messages, engine.defaults.validated(engine.info.context_tokens), toolbox.lines
+        )
+    except ValueError:
+        return False
+    return True
+
+
+def _answer_in_terminal(engine: Engine, messages: list[dict[str, str]], toolbox: Toolbox | None) -> str:
+    visible = VisibleText()
+    for item in engine.run(messages, None, toolbox):
+        if isinstance(item, str):
+            shown = visible.feed(item) if toolbox is not None else visible.add(item)
+        elif isinstance(item, ToolCallsEvent):
+            shown = visible.next_round()
+            print(shown, end="", flush=True)
+            shown = ""
+            for call in item.calls:
+                detail = call.error or json.dumps(dict(call.arguments), ensure_ascii=False)
+                print(f"\n[tool] {call.name or '?'} {detail}", flush=True)
+        elif isinstance(item, ToolResultEvent):
+            shown = ""
+            print(f"[tool] -> {item.content[:300]}", flush=True)
+        else:
+            continue
+        if shown:
+            print(shown, end="", flush=True)
+    rest = visible.next_round()
+    if rest:
+        print(rest, end="", flush=True)
+    final = engine.last_generation.final_answer
+    if final is not None:
+        print(visible.add(final), end="", flush=True)
+    return visible.shown.strip()
+
+
 def _chat(args: argparse.Namespace) -> int:
+    tools = _tool_config(args)
     registry, failure = _registry(args)
     if failure:
         print(f"[ERROR] The installed model could not be loaded: {failure}", flush=True)
@@ -307,6 +461,7 @@ def _chat(args: argparse.Namespace) -> int:
         if not loaded:
             return 0
     system = registry.system
+    _print_tools(tools)
     turns: list[dict[str, str]] = []
     print("[INFO] Type a message, /help lists the commands.", flush=True)
     while True:
@@ -327,7 +482,7 @@ def _chat(args: argparse.Namespace) -> int:
                 print("[INFO] New conversation.", flush=True)
             elif command == "/system":
                 if not rest:
-                    print(f"[INFO] system: {system or '(none)'}", flush=True)
+                    print(f"[INFO] system: {fill_date(system) or '(none)'}", flush=True)
                 elif rest == "off":
                     system = ""
                     print("[INFO] System message removed.", flush=True)
@@ -371,17 +526,20 @@ def _chat(args: argparse.Namespace) -> int:
             {"role": "user", "content": line},
         ]
         print("\nassistant> ", end="", flush=True)
+        toolbox = tools.toolbox() if tools.enabled() else None
+        if toolbox is not None and not _fits(engine, messages, toolbox):
+            toolbox = None
         try:
-            pieces = [delta for delta in engine.stream(messages) if not print(delta, end="", flush=True)]
+            answer = _answer_in_terminal(engine, messages, toolbox)
         except KeyboardInterrupt:
             print("\n[INFO] Answer stopped.", flush=True)
             continue
         except (RuntimeError, ValueError, MemoryError) as exc:
             print(f"\n[ERROR] {exc}", flush=True)
             continue
-        answer = "".join(pieces)
         result = engine.last_generation
-        turns.extend([{"role": "user", "content": line}, {"role": "assistant", "content": answer}])
+        answered = result.turns if toolbox is not None and result.turns else [{"role": "assistant", "content": answer}]
+        turns.extend([{"role": "user", "content": line}, *answered])
         used = result.prompt_tokens + result.completion_tokens
         note = f" dropped_turns={result.dropped_messages}" if result.dropped_messages else ""
         print(
@@ -401,6 +559,7 @@ def _verify(args: argparse.Namespace) -> int:
         device=resolve_device(args.device),
         graph=not args.no_graph,
         kernels=not args.no_kernels,
+        cache_mode=args.cache_mode,
     )
     for line in check.lines():
         print(f"[INFO] {line}", flush=True)
@@ -453,17 +612,19 @@ def main(argv: list[str] | None = None) -> int:
         default=str(ivonar_home() / "chats"),
         help="Directory that keeps the chat history of the web page.",
     )
+    _add_tool_arguments(serve)
     serve.set_defaults(handler=_serve)
 
     chat = commands.add_parser("chat", help="Chat in the terminal.")
     _add_model_arguments(chat)
+    _add_tool_arguments(chat)
     chat.set_defaults(handler=_chat)
 
     listing = commands.add_parser("models", help="List the installed models.")
     listing.set_defaults(handler=_models)
 
     pull = commands.add_parser("pull", help="Download a model release from Hugging Face.")
-    pull.add_argument("model", nargs="?", default=DEFAULT_MODEL, help="Release name, by default ivonar-nano.")
+    pull.add_argument("model", nargs="?", default=DEFAULT_MODEL, help="Release name on Hugging Face; by default the current Ivonar release.")
     pull.add_argument("--repo", help="Hugging Face repository; by default Ivonar/<model>.")
     pull.set_defaults(handler=_pull)
 
@@ -476,6 +637,7 @@ def main(argv: list[str] | None = None) -> int:
     verify.add_argument("--device", default="auto", help="auto, cpu or cuda.")
     verify.add_argument("--no-graph", action="store_true", help="Check the eager decoder instead of the graphs.")
     verify.add_argument("--no-kernels", action="store_true", help="Check the torch decoder instead of the ternary kernels.")
+    _add_cache_argument(verify)
     verify.set_defaults(handler=_verify)
 
     bench = commands.add_parser("bench", help="Measure prefill and decode speed of the served decoder.")

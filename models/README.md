@@ -8,14 +8,14 @@ it its own subfolder:
 
 ```
 models/
-  ivonar-nano/
+  ivonar-mini/
     packed_inference_checkpoint.pt
     tokenizer.json
     attribution_bundle.md
 ```
 
 It appears once the checkpoint and `tokenizer.json` are complete. With several
-models, name the folder: `ivonar chat --model ivonar-nano`. `ivonar models`
+models, name the folder: `ivonar chat --model ivonar-mini`. `ivonar models`
 lists what was found.
 
 The model files themselves stay out of version control.

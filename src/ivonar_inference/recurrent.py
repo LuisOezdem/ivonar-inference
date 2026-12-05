@@ -6,8 +6,37 @@ from torch import Tensor, nn
 
 from .quantization import TernaryLinear
 
-_SSD_CHUNK_LENGTHS = (256, 128, 64)
+_SSD_CHUNK_LENGTHS = (256, 128, 64, 32, 16, 8, 4, 2, 1)
 _SSD_MAX_LOG_RANGE = 30.0
+_STEP_LOG_FLOOR = 60.0
+
+
+def _chunk_factors(log_real: Tensor, log_imag: Tensor, dim: int) -> tuple[Tensor, ...]:
+    length = log_real.shape[dim]
+    middle = length // 2
+    mid_real = log_real.narrow(dim, middle, 1)
+    mid_imag = log_imag.narrow(dim, middle, 1)
+    end_real = log_real.narrow(dim, length - 1, 1)
+    end_imag = log_imag.narrow(dim, length - 1, 1)
+    start = torch.exp(log_real)
+    relative = log_real - mid_real
+    phase = log_imag - mid_imag
+    cos_phase = torch.cos(phase)
+    sin_phase = torch.sin(phase)
+    grow = torch.exp(relative)
+    shrink = torch.exp(-relative)
+    to_end = torch.exp(end_real - log_real)
+    end_phase = end_imag - log_imag
+    return (
+        start * torch.cos(log_imag),
+        start * torch.sin(log_imag),
+        grow * cos_phase,
+        grow * sin_phase,
+        shrink * cos_phase,
+        -shrink * sin_phase,
+        to_end * torch.cos(end_phase),
+        to_end * torch.sin(end_phase),
+    )
 
 
 def _scan_chunk_states(
@@ -86,11 +115,11 @@ class RecurrentMixer(nn.Module):
 
     def _ssd_chunk_length(self) -> int:
         peak_decay = float(F.softplus(self.log_decay.float()).max().item())
-        span = max(peak_decay * self.dt_max, torch.finfo(torch.float32).tiny)
+        span = min(peak_decay * self.dt_max, _STEP_LOG_FLOOR)
         for length in _SSD_CHUNK_LENGTHS:
-            if length * span <= _SSD_MAX_LOG_RANGE:
+            if (length // 2) * span <= _SSD_MAX_LOG_RANGE:
                 return length
-        raise RuntimeError("the trained decay leaves the range the chunked scan can absorb")
+        return 1
 
     def initial_state(self, batch_size: int, device: torch.device) -> dict[str, Tensor]:
         return {
@@ -210,14 +239,9 @@ class RecurrentMixer(nn.Module):
         step_real = (dt_blocks * decay_view).clamp(min=-60.0, max=0.0)
         log_real = torch.cumsum(step_real, dim=2)
         log_imag = torch.cumsum(dt_blocks * theta_view, dim=2)
-        cos_imag = torch.cos(log_imag)
-        sin_imag = torch.sin(log_imag)
-        forward_magnitude = torch.exp(log_real)
-        inverse_magnitude = torch.exp(-log_real)
-        a_real = forward_magnitude * cos_imag
-        a_imag = forward_magnitude * sin_imag
-        inverse_real = inverse_magnitude * cos_imag
-        inverse_imag = -inverse_magnitude * sin_imag
+        a_real, a_imag, grow_real, grow_imag, shrink_real, shrink_imag, end_real, end_imag = _chunk_factors(
+            log_real, log_imag, dim=2
+        )
 
         if chunk_len > 1:
             weights = torch.cat(
@@ -228,13 +252,20 @@ class RecurrentMixer(nn.Module):
             weights = torch.zeros_like(dt_blocks)
         scaled_b = b_blocks * weights
 
-        c_real = (c_blocks * a_real).permute(0, 1, 3, 2, 4)
-        c_imag = (c_blocks * a_imag).permute(0, 1, 3, 2, 4)
-        b_real = (scaled_b * inverse_real).permute(0, 1, 3, 2, 4)
-        b_imag = (scaled_b * inverse_imag).permute(0, 1, 3, 2, 4)
-        drive_heads = drive_blocks.permute(0, 1, 3, 2, 4)
+        order = (0, 1, 3, 2, 4)
+        c_start_real = (c_blocks * a_real).permute(order)
+        c_start_imag = (c_blocks * a_imag).permute(order)
+        c_mid_real = (c_blocks * grow_real).permute(order)
+        c_mid_imag = (c_blocks * grow_imag).permute(order)
+        b_mid_real = (scaled_b * shrink_real).permute(order)
+        b_mid_imag = (scaled_b * shrink_imag).permute(order)
+        b_end_real = (scaled_b * end_real).permute(order)
+        b_end_imag = (scaled_b * end_imag).permute(order)
+        drive_heads = drive_blocks.permute(order)
 
-        transfer = torch.matmul(c_real, b_real.transpose(-1, -2)) - torch.matmul(c_imag, b_imag.transpose(-1, -2))
+        transfer = torch.matmul(c_mid_real, b_mid_real.transpose(-1, -2)) - torch.matmul(
+            c_mid_imag, b_mid_imag.transpose(-1, -2)
+        )
         history = torch.matmul(transfer.tril(-1), drive_heads)
         diagonal = (c_blocks * b_blocks * dt_blocks * 0.5).sum(dim=-1).permute(0, 1, 3, 2).unsqueeze(-1)
 
@@ -243,22 +274,21 @@ class RecurrentMixer(nn.Module):
         first_half_dt = (0.5 * dt_blocks[:, :, 0]).unsqueeze(-1)
         last_half_dt = (0.5 * dt_blocks[:, :, -1]).unsqueeze(-1)
 
-        local_real = torch.matmul(b_real.transpose(-1, -2), drive_heads)
-        local_imag = torch.matmul(b_imag.transpose(-1, -2), drive_heads)
-        seed_real = incoming_force * first_half_dt + local_real
-        seed_imag = local_imag
+        local_real = torch.matmul(b_end_real.transpose(-1, -2), drive_heads)
+        local_imag = torch.matmul(b_end_imag.transpose(-1, -2), drive_heads)
+        seed = incoming_force * first_half_dt
         gate_real = a_real[:, :, -1].unsqueeze(-1)
         gate_imag = a_imag[:, :, -1].unsqueeze(-1)
-        increment_real = gate_real * seed_real - gate_imag * seed_imag + last_half_dt * chunk_force
-        increment_imag = gate_real * seed_imag + gate_imag * seed_real
+        increment_real = gate_real * seed + local_real + last_half_dt * chunk_force
+        increment_imag = gate_imag * seed + local_imag
 
         opening_real, opening_imag, state = _scan_chunk_states(
             gate_real, gate_imag, increment_real, increment_imag, state[..., 0], state[..., 1]
         )
 
-        carry_real = opening_real + incoming_force * first_half_dt
+        carry_real = opening_real + seed
         carry_imag = opening_imag
-        carried = torch.matmul(c_real, carry_real) - torch.matmul(c_imag, carry_imag)
+        carried = torch.matmul(c_start_real, carry_real) - torch.matmul(c_start_imag, carry_imag)
         block_y = (carried + history + diagonal * drive_heads).permute(0, 1, 3, 2, 4)
         return block_y.reshape(batch_size, seq_len, num_heads, head_dim), state, chunk_force[:, -1]
 
@@ -279,14 +309,9 @@ class RecurrentMixer(nn.Module):
         step_real = (dt * decay_view).clamp(min=-60.0, max=0.0)
         log_real = torch.cumsum(step_real, dim=1)
         log_imag = torch.cumsum(dt * theta_view, dim=1)
-        cos_imag = torch.cos(log_imag)
-        sin_imag = torch.sin(log_imag)
-        forward_magnitude = torch.exp(log_real)
-        inverse_magnitude = torch.exp(-log_real)
-        a_real = forward_magnitude * cos_imag
-        a_imag = forward_magnitude * sin_imag
-        inverse_real = inverse_magnitude * cos_imag
-        inverse_imag = -inverse_magnitude * sin_imag
+        a_real, a_imag, grow_real, grow_imag, shrink_real, shrink_imag, end_real, end_imag = _chunk_factors(
+            log_real, log_imag, dim=1
+        )
 
         carry_re = state[..., 0] + force * (0.5 * dt[:, 0]).unsqueeze(-1)
         carry_im = state[..., 1]
@@ -297,27 +322,34 @@ class RecurrentMixer(nn.Module):
             weights = torch.zeros_like(dt)
         scaled_b = b_coeff * weights
 
-        c_real = (c_coeff * a_real).permute(0, 2, 1, 3)
-        c_imag = (c_coeff * a_imag).permute(0, 2, 1, 3)
-        b_real = (scaled_b * inverse_real).permute(0, 2, 1, 3)
-        b_imag = (scaled_b * inverse_imag).permute(0, 2, 1, 3)
-        drive_heads = drive.permute(0, 2, 1, 3)
+        order = (0, 2, 1, 3)
+        c_start_real = (c_coeff * a_real).permute(order)
+        c_start_imag = (c_coeff * a_imag).permute(order)
+        c_mid_real = (c_coeff * grow_real).permute(order)
+        c_mid_imag = (c_coeff * grow_imag).permute(order)
+        b_mid_real = (scaled_b * shrink_real).permute(order)
+        b_mid_imag = (scaled_b * shrink_imag).permute(order)
+        b_end_real = (scaled_b * end_real).permute(order)
+        b_end_imag = (scaled_b * end_imag).permute(order)
+        drive_heads = drive.permute(order)
 
-        transfer = torch.matmul(c_real, b_real.transpose(-1, -2)) - torch.matmul(c_imag, b_imag.transpose(-1, -2))
+        transfer = torch.matmul(c_mid_real, b_mid_real.transpose(-1, -2)) - torch.matmul(
+            c_mid_imag, b_mid_imag.transpose(-1, -2)
+        )
         history = torch.matmul(transfer.tril(-1), drive_heads)
-        carried = torch.matmul(c_real, carry_re) - torch.matmul(c_imag, carry_im)
+        carried = torch.matmul(c_start_real, carry_re) - torch.matmul(c_start_imag, carry_im)
         diagonal = (c_coeff * b_coeff * dt * 0.5).sum(dim=-1).permute(0, 2, 1).unsqueeze(-1)
         y = (carried + history + diagonal * drive_heads).permute(0, 2, 1, 3)
 
-        residual_real = carry_re + torch.matmul(b_real.transpose(-1, -2), drive_heads)
-        residual_imag = carry_im + torch.matmul(b_imag.transpose(-1, -2), drive_heads)
+        local_real = torch.matmul(b_end_real.transpose(-1, -2), drive_heads)
+        local_imag = torch.matmul(b_end_imag.transpose(-1, -2), drive_heads)
         last_real = a_real[:, -1].unsqueeze(-1)
         last_imag = a_imag[:, -1].unsqueeze(-1)
         next_force = b_coeff[:, -1].unsqueeze(-1) * drive[:, -1].unsqueeze(-2)
         next_state = torch.stack(
             (
-                last_real * residual_real - last_imag * residual_imag + (0.5 * dt[:, -1]).unsqueeze(-1) * next_force,
-                last_real * residual_imag + last_imag * residual_real,
+                last_real * carry_re - last_imag * carry_im + local_real + (0.5 * dt[:, -1]).unsqueeze(-1) * next_force,
+                last_real * carry_im + last_imag * carry_re + local_imag,
             ),
             dim=-1,
         )

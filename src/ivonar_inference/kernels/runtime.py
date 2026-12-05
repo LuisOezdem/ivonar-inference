@@ -21,6 +21,11 @@ _ATTRIBUTE_MAX_ACCESS_WINDOW = 109
 _STREAM_ATTRIBUTE_ACCESS_WINDOW = 1
 _ACCESS_PROPERTY_NORMAL = 0
 _ACCESS_PROPERTY_PERSISTING = 2
+_ATTRIBUTE_MAX_SHARED_PER_BLOCK = 8
+_ATTRIBUTE_MAX_SHARED_PER_BLOCK_OPTIN = 97
+_FUNCTION_MAX_DYNAMIC_SHARED = 8
+_FUNCTION_MAX_THREADS = 0
+_FUNCTION_STATIC_SHARED = 1
 
 
 class KernelError(RuntimeError):
@@ -122,6 +127,8 @@ class _Driver:
             c_void_p, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_void_p, c_void_p, c_void_p,
         ]
         lib.cuDeviceGetAttribute.argtypes = [POINTER(c_int), c_int, c_int]
+        lib.cuFuncGetAttribute.argtypes = [POINTER(c_int), c_int, c_void_p]
+        lib.cuFuncSetAttribute.argtypes = [c_void_p, c_int, c_int]
         lib.cuCtxSetLimit.argtypes = [c_int, c_size_t]
         lib.cuStreamSetAttribute.argtypes = [c_void_p, c_int, POINTER(_AttributeValue)]
         self.lib = lib
@@ -167,6 +174,28 @@ class _Driver:
         value = c_int()
         self.check(self.lib.cuDeviceGetAttribute(byref(value), attribute, device_index))
         return int(value.value)
+
+    def function_attribute(self, function: c_void_p, attribute: int) -> int:
+        value = c_int()
+        self.check(self.lib.cuFuncGetAttribute(byref(value), attribute, function))
+        return int(value.value)
+
+    def launch_fits(self, device_index: int, launch: "Launch") -> bool:
+        shared = self.function_attribute(launch.kernel.function, _FUNCTION_STATIC_SHARED) + launch.shared
+        threads = launch.block[0] * launch.block[1] * launch.block[2]
+        limit = self.device_attribute(device_index, _ATTRIBUTE_MAX_SHARED_PER_BLOCK)
+        if launch.shared:
+            limit = max(limit, self.shared_optin(device_index))
+        return shared <= limit and threads <= self.function_attribute(launch.kernel.function, _FUNCTION_MAX_THREADS)
+
+    def shared_optin(self, device_index: int) -> int:
+        try:
+            return self.device_attribute(device_index, _ATTRIBUTE_MAX_SHARED_PER_BLOCK_OPTIN)
+        except KernelError:
+            return self.device_attribute(device_index, _ATTRIBUTE_MAX_SHARED_PER_BLOCK)
+
+    def allow_shared(self, function: c_void_p, nbytes: int) -> None:
+        self.check(self.lib.cuFuncSetAttribute(function, _FUNCTION_MAX_DYNAMIC_SHARED, int(nbytes)))
 
     def persisting_capacity(self, device_index: int) -> int:
         try:

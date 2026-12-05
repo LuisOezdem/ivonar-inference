@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from ivonar_inference import cli
-from ivonar_inference.download import PullJob
+from ivonar_inference.download import DEFAULT_MODEL, PullJob
 from ivonar_inference.engine import Engine, GenerationSettings, ModelInfo
 from ivonar_inference.paths import MODEL_FILE, TOKENIZER_FILE
 from ivonar_inference.registry import ModelRegistry
@@ -57,7 +57,7 @@ def test_server_starts_without_a_model_and_explains_what_to_do(tmp_path: Path, i
     assert status["ready"] is False and status["model"] is None
     assert status["models"] == []
     assert status["download"]["phase"] == "idle"
-    assert status["catalog"]["name"] == "ivonar-nano"
+    assert status["catalog"]["name"] == DEFAULT_MODEL
     assert status["catalog"]["folder"] == str(isolated_home / "models")
     assert client.get("/v1/models").json()["data"] == []
     refused = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]})
@@ -76,8 +76,8 @@ def test_download_button_fetches_loads_and_then_refuses_a_second_download(tmp_pa
     state = _wait_for(client, "ready")
     assert state["done"] == state["total"] == 7
     status = client.get("/api/status").json()
-    assert status["ready"] is True and status["model"] == "ivonar-nano"
-    assert [entry["name"] for entry in status["models"]] == ["ivonar-nano"]
+    assert status["ready"] is True and status["model"] == DEFAULT_MODEL
+    assert [entry["name"] for entry in status["models"]] == [DEFAULT_MODEL]
     assert registry.defaults.max_tokens == 32
     reply = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]})
     assert reply.status_code == 200
@@ -106,14 +106,14 @@ def test_a_failed_download_can_be_retried(tmp_path: Path, isolated_home: Path) -
 
 
 def test_models_are_found_in_the_user_folder_from_any_directory(tmp_path: Path, isolated_home: Path, monkeypatch) -> None:
-    _install(isolated_home / "models" / "ivonar-nano")
+    _install(isolated_home / "models" / "ivonar-mini")
     elsewhere = tmp_path / "somewhere"
     elsewhere.mkdir()
     monkeypatch.chdir(elsewhere)
     registry = ModelRegistry(loader=_fake_loader)
     assert registry.installed()
     engine = registry.load_first()
-    assert engine.info.model_id == "ivonar-nano"
+    assert engine.info.model_id == "ivonar-mini"
 
 
 def _run_chat(monkeypatch, lines: list[str], capsys) -> str:
@@ -142,7 +142,7 @@ def test_terminal_chat_offers_the_download_only_without_a_model(tmp_path: Path, 
     output = _run_chat(monkeypatch, ["hello", "/download", "hello", "/download", "/exit"], capsys)
     assert "No model is installed yet. Type /download" in output
     assert "There is no model yet; type /download, or copy a model folder into" in output
-    assert f"Saved to {isolated_home / 'models' / 'ivonar-nano'}" in output
+    assert f"Saved to {isolated_home / 'models' / DEFAULT_MODEL}" in output
     assert "assistant>" in output
     assert "A model is already installed" in output
 
@@ -219,10 +219,10 @@ def test_pull_says_when_everything_is_already_there(tmp_path: Path, isolated_hom
 
 def test_switching_to_the_model_in_use_keeps_the_conversation(tmp_path: Path, isolated_home: Path, monkeypatch, capsys) -> None:
     monkeypatch.chdir(tmp_path)
-    _install(isolated_home / "models" / "ivonar-nano")
+    _install(isolated_home / "models" / "ivonar-mini")
     monkeypatch.setattr(Engine, "load", classmethod(lambda cls, model_path, **options: _fake_loader(model_path, **options)))
-    output = _run_chat(monkeypatch, ["/model ivonar-nano", "/exit"], capsys)
-    assert "Already using ivonar-nano." in output
+    output = _run_chat(monkeypatch, ["/model ivonar-mini", "/exit"], capsys)
+    assert "Already using ivonar-mini." in output
     assert "New conversation" not in output
 
 

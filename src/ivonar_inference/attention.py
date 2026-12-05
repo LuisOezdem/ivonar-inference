@@ -87,12 +87,17 @@ class LatentAttention(nn.Module):
         active_context: int,
         rope_base: float = 10000.0,
         scaling_strategy: str = "linear",
+        rope_keys: int = 0,
     ) -> None:
         super().__init__()
         self.hidden_dim = int(q_proj.in_features)
         self.num_heads = int(num_heads)
         if self.hidden_dim % self.num_heads != 0:
             raise ValueError("hidden_dim must be divisible by num_heads")
+        self.rope_keys = int(rope_keys) or self.num_heads
+        if self.rope_keys < 0 or self.num_heads % self.rope_keys != 0:
+            raise ValueError("rope_keys must be 0 or divide num_heads")
+        self.rope_group = self.num_heads // self.rope_keys
         self.head_dim = self.hidden_dim // self.num_heads
         if self.head_dim < 4:
             raise ValueError("head_dim must be at least 4 for MLA decoupled RoPE")
@@ -103,7 +108,7 @@ class LatentAttention(nn.Module):
             "q_proj": (self.hidden_dim, self.hidden_dim),
             "kv_down_proj": (self.hidden_dim, self.latent_dim),
             "k_nope_up_proj": (self.latent_dim, self.num_heads * self.nope_dim),
-            "k_rope_proj": (self.hidden_dim, self.num_heads * self.rope_dim),
+            "k_rope_proj": (self.hidden_dim, self.rope_keys * self.rope_dim),
             "v_up_proj": (self.latent_dim, self.hidden_dim),
             "out_proj": (self.hidden_dim, self.hidden_dim),
         }
@@ -133,13 +138,18 @@ class LatentAttention(nn.Module):
             scaling_strategy=scaling_strategy,
         )
 
+    def rope_keys_per_head(self, keys: Tensor) -> Tensor:
+        if self.rope_group == 1:
+            return keys
+        return keys.repeat_interleave(self.rope_group, dim=-2)
+
     def forward(self, x: Tensor, state: dict[str, Tensor] | None = None) -> tuple[Tensor, dict[str, Tensor]]:
         if state is not None:
             raise ValueError("attention runs a prompt from the beginning; the decoder continues it")
         batch_size, seq_len, _ = x.shape
         q = self.q_proj(x).view(batch_size, seq_len, self.num_heads, self.head_dim)
         latent = self.kv_down_proj(x)
-        k_rope = self.k_rope_proj(x).view(batch_size, seq_len, self.num_heads, self.rope_dim)
+        k_rope = self.rope_keys_per_head(self.k_rope_proj(x).view(batch_size, seq_len, self.rope_keys, self.rope_dim))
         k_nope = self.k_nope_up_proj(latent).view(batch_size, seq_len, self.num_heads, self.nope_dim)
         v = self.v_up_proj(latent).view(batch_size, seq_len, self.num_heads, self.head_dim)
         q_rotated = torch.cat((q[..., : self.nope_dim], self.rope.rotate(q[..., self.nope_dim :], offset=0)), dim=-1)

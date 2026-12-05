@@ -10,8 +10,6 @@ from .recurrent import RecurrentMixer
 
 
 class IvonarBlock(nn.Module):
-    """One residual block: a normalized sequence mixer followed by a normalized feed-forward."""
-
     def __init__(
         self,
         mixer_type: str,
@@ -35,19 +33,38 @@ class IvonarBlock(nn.Module):
         return x + self.ffn(self.ffn_norm(x)), state
 
 
+class DraftHead(nn.Module):
+    def __init__(
+        self,
+        hidden_norm: RMSNorm,
+        embedding_norm: RMSNorm,
+        combine: nn.Module,
+        block: IvonarBlock,
+        final_norm: RMSNorm,
+    ) -> None:
+        super().__init__()
+        if block.mixer_type != "mla":
+            raise ValueError("the draft head's block must be an attention block")
+        self.hidden_norm = hidden_norm
+        self.embedding_norm = embedding_norm
+        self.combine = combine
+        self.block = block
+        self.final_norm = final_norm
+
+    def forward(self, hidden: Tensor, next_embeddings: Tensor) -> Tensor:
+        x = self.combine(torch.cat((self.hidden_norm(hidden), self.embedding_norm(next_embeddings)), dim=-1))
+        x, _ = self.block(x)
+        return self.final_norm(x)
+
+
 class IvonarModel(nn.Module):
-    """An Ivonar language model assembled from packed ternary weights.
-
-    ``forward`` scores a whole sequence in one pass; ``prefill`` does the same
-    for a prompt and hands the per-layer states to the decoder.
-    """
-
     def __init__(
         self,
         config: ModelConfig,
         token_io: TokenHead,
         blocks: list[IvonarBlock],
         final_norm: RMSNorm,
+        draft: DraftHead | None = None,
     ) -> None:
         super().__init__()
         if len(blocks) != config.num_layers:
@@ -56,6 +73,7 @@ class IvonarModel(nn.Module):
         self.token_io = token_io
         self.blocks = nn.ModuleList(blocks)
         self.final_norm = final_norm
+        self.draft = draft
 
     @property
     def device(self) -> torch.device:
@@ -77,14 +95,20 @@ class IvonarModel(nn.Module):
 
     @torch.no_grad()
     def forward(self, input_ids: Tensor) -> Tensor:
-        """Logits for every position of ``input_ids``, shape [batch_size, seq_len, vocab_size]."""
-
         x, _ = self._run_blocks(input_ids)
         return self.token_io.project(x)
 
     @torch.no_grad()
     def prefill(self, input_ids: Tensor) -> tuple[Tensor, list[dict[str, Tensor]]]:
-        """Run a prompt in one pass; returns the last position's logits and the per-layer states."""
-
         x, states = self._run_blocks(input_ids)
         return self.token_io.project(x[:, -1]), states
+
+    @torch.no_grad()
+    def draft_logits(self, input_ids: Tensor) -> Tensor:
+        if self.draft is None:
+            raise RuntimeError("this model has no draft head")
+        if input_ids.shape[1] < 2:
+            raise ValueError("the draft head needs at least two tokens")
+        x, _ = self._run_blocks(input_ids)
+        next_embeddings = self.token_io.embed(input_ids[:, 1:])
+        return self.token_io.project(self.draft(x[:, :-1], next_embeddings))

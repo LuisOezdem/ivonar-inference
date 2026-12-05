@@ -18,5 +18,9 @@ $normal = { param($path) $path.Replace("/", "\").TrimEnd("\").ToLowerInvariant()
 $onPath = @($env:Path -split ";" | Where-Object { $_ } | ForEach-Object { & $normal $_ }) -contains (& $normal $bin)
 if (-not $onPath) { uv tool update-shell | Out-Null }
 
+Write-Host "Downloading Ivonar Mini (about 550 MB)"
+& (Join-Path $bin "ivonar.exe") pull
+if ($LASTEXITCODE -ne 0) { Write-Host "The download did not finish; the chat page offers it again." }
+
 Write-Host "Starting Ivonar; next time run: ivonar serve"
 & (Join-Path $bin "ivonar.exe") serve @args

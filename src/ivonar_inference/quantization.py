@@ -64,12 +64,6 @@ def _best_time(run) -> float:
 
 
 def cpu_prefers_half() -> bool:
-    """Whether this CPU multiplies a vector by float16 weights clearly faster than by float32 ones.
-
-    Measured once per process: CPUs with fast half-precision conversion
-    decode about twice as fast from float16 weights, older ones slower.
-    """
-
     global _cpu_half
     if _cpu_half is None:
         try:
@@ -86,12 +80,13 @@ def cpu_prefers_half() -> bool:
 
 
 def runtime_dtype(device: torch.device | str) -> torch.dtype:
-    """The precision the unpacked weights are kept in on ``device``; either holds the ternary values exactly."""
-
     kind = torch.device(device).type
     if kind == "cuda" or (kind == "cpu" and cpu_prefers_half()):
         return torch.float16
     return torch.float32
+
+
+_CODE_SHIFT = 128.0
 
 
 def quantized_linear(x: Tensor, weight: Tensor, bias: Tensor | None, eps: float = 1e-5) -> Tensor:
@@ -104,8 +99,8 @@ def quantized_linear(x: Tensor, weight: Tensor, bias: Tensor | None, eps: float 
     zero = _zero(x.device)
     codes = torch.empty_like(x, dtype=weight.dtype)
     torch.addcdiv(zero, x.detach(), bound, value=127.0, out=codes)
-    out = F.linear(codes.round_(), weight)
-    return torch.addcmul(zero if bias is None else bias, out, bound, value=1.0 / 127.0).to(dtype=x.dtype)
+    out = F.linear(codes.round_().mul_(1.0 / _CODE_SHIFT), weight)
+    return torch.addcmul(zero if bias is None else bias, out, bound, value=_CODE_SHIFT / 127.0).to(dtype=x.dtype)
 
 
 def _same_device(first: torch.device, second: torch.device) -> bool:

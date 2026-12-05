@@ -129,8 +129,8 @@ def test_pull_goes_to_the_user_model_folder_by_default(isolated_home: Path, monk
 
 
 def test_file_url_points_at_the_published_release() -> None:
-    assert download.file_url("Ivonar/ivonar-nano", MODEL_FILE) == (
-        f"https://huggingface.co/Ivonar/ivonar-nano/resolve/main/{MODEL_FILE}"
+    assert download.file_url("Ivonar/ivonar-mini", MODEL_FILE) == (
+        f"https://huggingface.co/Ivonar/ivonar-mini/resolve/main/{MODEL_FILE}"
     )
 
 

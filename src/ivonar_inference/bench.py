@@ -19,6 +19,12 @@ class BenchResult:
     completion_tokens: int
     completion_seconds: float
     first_token_seconds: float = 0.0
+    device: str = "cpu"
+    threads: int = 0
+    peak_memory_bytes: int = 0
+    speculative_steps: int = 0
+    cache_mode: str = "full"
+    kv_bytes_per_token: int = 0
 
     @property
     def step_tokens_per_second(self) -> float:
@@ -36,7 +42,22 @@ class BenchResult:
             f"end to end: {self.completion_tokens} tokens in {self.completion_seconds:.2f} s, "
             f"{self.completion_tokens_per_second:.0f} tokens per second, first token after "
             f"{self.first_token_seconds * 1000:.0f} ms",
-        ]
+            self._hardware_line(),
+        ] + self._speculation_lines()
+
+    def _speculation_lines(self) -> list[str]:
+        if not self.speculative_steps:
+            return []
+        per_step = self.step_tokens / self.speculative_steps
+        return [f"speculation: {self.speculative_steps} steps, {per_step:.2f} tokens per step"]
+
+    def _hardware_line(self) -> str:
+        if self.device.startswith("cuda"):
+            return (
+                f"device: {self.device}, peak memory {self.peak_memory_bytes / 2**30:.2f} GiB, {self.cache_mode} "
+                f"attention cache of {self.kv_bytes_per_token} bytes per token"
+            )
+        return f"device: {self.device}, {self.threads} threads"
 
 
 def _synchronize(device: torch.device) -> None:
@@ -69,19 +90,28 @@ def run_benchmark(engine: Engine, prompt: str = DEFAULT_PROMPT, tokens: int = 25
         decoder.sample()
         decoder.advance_many(warmup)
         _synchronize(decoder.device)
+        drafted = int(getattr(decoder, "spec_steps", 0))
         started = time.perf_counter()
         done = 0
         while done < steps:
             done += len(decoder.advance_many(min(decoder.burst_size, steps - done)))
         _synchronize(decoder.device)
         step_seconds = time.perf_counter() - started
+        drafted = int(getattr(decoder, "spec_steps", 0)) - drafted
     result = engine.complete(messages, settings)
+    on_gpu = decoder.device.type == "cuda"
     return BenchResult(
         prompt_tokens=prompt_tokens,
         prefill_seconds=prefill_seconds,
-        step_tokens=steps,
+        step_tokens=done,
         step_seconds=step_seconds,
         completion_tokens=result.completion_tokens,
         completion_seconds=result.seconds,
         first_token_seconds=result.first_token_seconds,
+        device=str(decoder.device),
+        threads=int(getattr(decoder, "threads", torch.get_num_threads())),
+        peak_memory_bytes=int(torch.cuda.max_memory_allocated(decoder.device)) if on_gpu else 0,
+        speculative_steps=drafted,
+        cache_mode=str(getattr(decoder, "cache_mode", "full")),
+        kv_bytes_per_token=int(getattr(decoder, "kv_bytes_per_token", 0)),
     )

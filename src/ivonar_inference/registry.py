@@ -2,22 +2,26 @@ from __future__ import annotations
 
 import gc
 import threading
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import torch
 
-from .engine import Engine, GenerationSettings
+from .clock import BASE_SYSTEM, DATE_LINE, DEFAULT_SYSTEM, without_date
+from .decoder import DEFAULT_CACHE_MODE
+from .engine import Engine, GenerationSettings, changed_settings
 from .paths import available_models, model_name, resolve_model_path
 
-DEFAULT_SYSTEM = "Your name is Ivonar. Give a helpful answer to what the user writes."
+__all__ = ["BASE_SYSTEM", "DATE_LINE", "DEFAULT_SYSTEM", "ModelEntry", "ModelRegistry", "default_system"]
+
+
+def default_system(date: bool = True) -> str:
+    return DEFAULT_SYSTEM if date else BASE_SYSTEM
 
 
 @dataclass(frozen=True)
 class ModelEntry:
-    """A model the registry can serve."""
-
     name: str
     path: Path
     loaded: bool
@@ -27,13 +31,6 @@ class ModelEntry:
 
 
 class ModelRegistry:
-    """Every model found on disk, with at most one loaded at a time.
-
-    Loading releases the previous model first, so several installed models
-    cost disk space rather than memory. The registry may start empty and
-    load a model once one has been downloaded.
-    """
-
     def __init__(
         self,
         current: Engine | None = None,
@@ -45,13 +42,25 @@ class ModelRegistry:
         system: str | None = None,
         kernels: bool = True,
         loader: Callable[..., Engine] | None = None,
+        speculative: bool = True,
+        cache_mode: str = DEFAULT_CACHE_MODE,
+        date: bool = True,
+        chosen: Iterable[str] | None = None,
     ) -> None:
         self.root = Path.cwd() if root is None else Path(root)
         self.device = device
         self.graph = graph
         self.kernels = kernels
+        self.speculative = speculative
+        self.cache_mode = cache_mode
         self.defaults = defaults or (current.defaults if current is not None else GenerationSettings())
-        self.system = DEFAULT_SYSTEM if system is None else system
+        if chosen is not None:
+            self.chosen = frozenset(chosen)
+        else:
+            self.chosen = changed_settings(defaults) if defaults is not None else frozenset()
+        self.date = date
+        text = default_system(date) if system is None else system
+        self.system = text if date else without_date(text)
         self.notes: list[str] = []
         self._engine = current
         self._path = None if current_path is None else Path(current_path)
@@ -87,12 +96,6 @@ class ModelRegistry:
         return [ModelEntry(name, path, name == current) for name, path in sorted(found.items())]
 
     def load(self, target: Path, tokenizer_path: Path | str | None = None) -> Engine:
-        """Load ``target`` in place of the model in memory and return its engine.
-
-        The previous model is released first so two never share the memory;
-        when the new one fails to load, the previous one is loaded again.
-        """
-
         target = Path(target)
         with self._lock:
             if self._engine is not None and self._path == target:
@@ -118,22 +121,31 @@ class ModelRegistry:
             return engine
 
     def load_first(self, preferred: Path | str | None = None) -> Engine:
-        """Load ``preferred`` when given, otherwise the first installed model."""
-
         return self.load(resolve_model_path(preferred, root=self.root))
 
     def switch(self, name: str) -> Engine:
-        """Load the named model and release the one in memory; returns the new engine."""
-
         return self.load(resolve_model_path(name, root=self.root))
+
+    def choose(self, values: Mapping[str, object], recommended: GenerationSettings | None = None) -> None:
+        self.defaults = replace(self.defaults, **values)
+        kept = set(self.chosen)
+        for name, value in values.items():
+            if recommended is not None and getattr(recommended, name) == value:
+                kept.discard(name)
+            else:
+                kept.add(name)
+        self.chosen = frozenset(kept)
 
     def _load_on_device(self, target: Path, tokenizer_path: Path | str | None) -> Engine:
         options = {
             "tokenizer_path": tokenizer_path,
             "model_id": self._name_of(target),
             "defaults": self.defaults,
+            "chosen": self.chosen,
             "graph": self.graph,
             "kernels": self.kernels,
+            "speculative": self.speculative,
+            "cache_mode": self.cache_mode,
         }
         try:
             return self._loader(target, device=self.device, **options)

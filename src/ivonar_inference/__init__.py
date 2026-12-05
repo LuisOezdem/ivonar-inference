@@ -8,7 +8,7 @@ from .server import create_app
 from .tokenizer import TernaryTokenizer, format_chat_messages
 
 __version__ = "0.3.0"
-DEFAULT_MODEL_ID = "ivonar-nano"
+DEFAULT_MODEL_ID = "ivonar-mini"
 
 __all__ = [
     "DEFAULT_MODEL_ID",

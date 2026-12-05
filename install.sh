@@ -25,5 +25,8 @@ case ":$PATH:" in
     *) uv tool update-shell >/dev/null 2>&1 || true ;;
 esac
 
+echo "Downloading Ivonar Mini (about 550 MB)"
+"$BIN/ivonar" pull || echo "The download did not finish; the chat page offers it again."
+
 echo "Starting Ivonar; next time run: ivonar serve"
 exec "$BIN/ivonar" serve "$@"

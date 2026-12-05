@@ -11,7 +11,7 @@ from .attention import LatentAttention
 from .config import ModelConfig
 from .layers import GatedFeedForward, TokenHead, RMSNorm
 from .recurrent import RecurrentMixer
-from .model import IvonarBlock, IvonarModel
+from .model import DraftHead, IvonarBlock, IvonarModel
 from .quantization import TernaryLinear, runtime_dtype
 
 PACKED_FORMAT = "ivonar_packed_ternary_inference"
@@ -55,8 +55,6 @@ def _cuda_problem() -> str | None:
 
 
 def pick_device(requested: str = "auto") -> tuple[str, str | None]:
-    """The device to run on and, when a GPU is present but unusable, the reason the CPU was chosen."""
-
     if requested.strip().lower() != "auto":
         return requested, None
     with warnings.catch_warnings():
@@ -74,8 +72,6 @@ def pick_device(requested: str = "auto") -> tuple[str, str | None]:
 
 
 def resolve_device(requested: str = "auto") -> str:
-    """Turn ``auto`` into the fastest device this machine can actually run."""
-
     return pick_device(requested)[0]
 
 
@@ -113,8 +109,6 @@ def _validate_state(state: dict[str, Any]) -> None:
 
 
 class _StateReader:
-    """Hands out state tensors by key and reports what was never asked for."""
-
     def __init__(self, state: dict[str, torch.Tensor]) -> None:
         self.state = state
         self.used: set[str] = set()
@@ -143,9 +137,59 @@ class _StateReader:
         return sorted(set(self.state) - self.used)
 
 
-def build_model(config: ModelConfig, state: dict[str, torch.Tensor]) -> IvonarModel:
-    """Assemble the model on the CPU from a packed state dictionary."""
+def _attention(reader: _StateReader, prefix: str, config: ModelConfig) -> LatentAttention:
+    hidden = config.hidden_dim
+    return LatentAttention(
+        reader.linear(f"{prefix}.q_proj", hidden),
+        reader.linear(f"{prefix}.kv_down_proj", hidden),
+        reader.linear(f"{prefix}.k_nope_up_proj", config.latent_dim),
+        reader.linear(f"{prefix}.k_rope_proj", hidden),
+        reader.linear(f"{prefix}.v_up_proj", config.latent_dim),
+        reader.linear(f"{prefix}.out_proj", hidden),
+        num_heads=config.num_heads,
+        base_context=config.base_context,
+        active_context=config.seq_len,
+        rope_base=config.rope_base,
+        scaling_strategy=config.longrope_scaling,
+        rope_keys=config.rope_keys,
+    )
 
+
+def _feed_forward(reader: _StateReader, prefix: str, config: ModelConfig) -> GatedFeedForward:
+    hidden = config.hidden_dim
+    return GatedFeedForward(
+        reader.linear(f"{prefix}.gate_proj", hidden),
+        reader.linear(f"{prefix}.up_proj", hidden),
+        reader.linear(f"{prefix}.down_proj", config.dense_dim),
+    )
+
+
+DRAFT_PREFIX = "mtp."
+
+
+def _draft_head(reader: _StateReader, config: ModelConfig) -> DraftHead:
+    hidden = config.hidden_dim
+    norms: dict[str, RMSNorm] = {}
+    for name in ("hidden_norm", "embedding_norm", "final_norm", "block.mixer_norm", "block.ffn_norm"):
+        key = f"{DRAFT_PREFIX}{name}.weight"
+        weight = reader.take(key)
+        if tuple(weight.shape) != (hidden,):
+            raise RuntimeError(f"{key} has shape {tuple(weight.shape)}, expected ({hidden},)")
+        norms[name] = RMSNorm(weight)
+    combine = reader.linear("mtp.combine", 2 * hidden)
+    if combine.out_features != hidden:
+        raise RuntimeError(f"mtp.combine has {combine.out_features} outputs, expected {hidden}")
+    block = IvonarBlock(
+        "mla",
+        norms["block.mixer_norm"],
+        _attention(reader, "mtp.block.mixer", config),
+        norms["block.ffn_norm"],
+        _feed_forward(reader, "mtp.block.ffn", config),
+    )
+    return DraftHead(norms["hidden_norm"], norms["embedding_norm"], combine, block, norms["final_norm"])
+
+
+def build_model(config: ModelConfig, state: dict[str, torch.Tensor]) -> IvonarModel:
     _validate_state(state)
     reader = _StateReader(state)
     hidden = config.hidden_dim
@@ -169,24 +213,8 @@ def build_model(config: ModelConfig, state: dict[str, torch.Tensor]) -> IvonarMo
                 state_dim=config.state_dim,
             )
         else:
-            mixer = LatentAttention(
-                reader.linear(f"{prefix}.mixer.q_proj", hidden),
-                reader.linear(f"{prefix}.mixer.kv_down_proj", hidden),
-                reader.linear(f"{prefix}.mixer.k_nope_up_proj", config.latent_dim),
-                reader.linear(f"{prefix}.mixer.k_rope_proj", hidden),
-                reader.linear(f"{prefix}.mixer.v_up_proj", config.latent_dim),
-                reader.linear(f"{prefix}.mixer.out_proj", hidden),
-                num_heads=config.num_heads,
-                base_context=config.base_context,
-                active_context=config.seq_len,
-                rope_base=config.rope_base,
-                scaling_strategy=config.longrope_scaling,
-            )
-        ffn = GatedFeedForward(
-            reader.linear(f"{prefix}.ffn.gate_proj", hidden),
-            reader.linear(f"{prefix}.ffn.up_proj", hidden),
-            reader.linear(f"{prefix}.ffn.down_proj", config.dense_dim),
-        )
+            mixer = _attention(reader, f"{prefix}.mixer", config)
+        ffn = _feed_forward(reader, f"{prefix}.ffn", config)
         blocks.append(
             IvonarBlock(
                 kind,
@@ -197,10 +225,18 @@ def build_model(config: ModelConfig, state: dict[str, torch.Tensor]) -> IvonarMo
             )
         )
     final_norm = RMSNorm(reader.take("final_norm.weight"))
+    has_draft = any(key.startswith(DRAFT_PREFIX) for key in state)
+    if config.draft_depth > 0 and not has_draft:
+        raise RuntimeError("the config names a draft head (mtp_depth=1) but model_state has no mtp entries")
+    draft = None
+    if has_draft:
+        if config.draft_depth == 0:
+            raise RuntimeError("model_state carries a draft head (mtp.*) that the config does not name")
+        draft = _draft_head(reader, config)
     unused = reader.unused()
     if unused:
         raise RuntimeError(f"model_state has entries the model does not use: {', '.join(unused[:5])}")
-    return IvonarModel(config, token_io, blocks, final_norm)
+    return IvonarModel(config, token_io, blocks, final_norm, draft=draft)
 
 
 def materialize_weights(model: IvonarModel, dtype: torch.dtype) -> None:
@@ -215,13 +251,6 @@ def load_model(
     expected_tokenizer_sha256: str | None = None,
     materialize: bool = True,
 ) -> LoadedModel:
-    """Load an Ivonar model file and prepare it for decoding on ``device``.
-
-    ``materialize`` unpacks the ternary weights into full-precision matrices
-    for the torch code path; the ternary kernels read the packed weights and
-    skip it.
-    """
-
     model_file = Path(path)
     payload = torch.load(model_file, map_location="cpu", weights_only=True)
     if not isinstance(payload, dict):

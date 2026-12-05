@@ -61,9 +61,32 @@ def _packed(generator: torch.Generator, out_features: int, in_features: int) -> 
     return packed.contiguous(), scales
 
 
-def tiny_state(config: ModelConfig, seed: int = 0) -> dict[str, torch.Tensor]:
-    """A random but well-formed packed state for ``config``."""
+def tiny_v2_config(vocab_size: int = 300, rope_keys: int = 2, draft: bool = True, **overrides) -> ModelConfig:
+    return ModelConfig.from_payload(
+        {
+            **CONTRACT,
+            "architecture_version": 2,
+            "name": "TINY",
+            "vocab_size": vocab_size,
+            "seq_len": 32,
+            "hidden_dim": 16,
+            "num_layers": 4,
+            "num_heads": 4,
+            "state_dim": 3,
+            "layer_types": ["mamba", "mla", "mamba", "mla"],
+            "dense_intermediate_dim": 32,
+            "mla_latent_dim": 8,
+            "mla_rope_keys": rope_keys,
+            "mtp_depth": 1 if draft else 0,
+            "base_context": 32,
+            "final_context": 32,
+            "num_experts": 0,
+            **overrides,
+        }
+    )
 
+
+def tiny_state(config: ModelConfig, seed: int = 0) -> dict[str, torch.Tensor]:
     generator = torch.Generator().manual_seed(seed)
     state: dict[str, torch.Tensor] = {}
 
@@ -76,6 +99,22 @@ def tiny_state(config: ModelConfig, seed: int = 0) -> dict[str, torch.Tensor]:
 
     hidden, heads, state_dim = config.hidden_dim, config.num_heads, config.state_dim
     head_dim = hidden // heads
+    rope_dim = max(2, (head_dim // 2) // 2 * 2)
+    nope_dim = head_dim - rope_dim
+    rope_keys = config.rope_keys or heads
+
+    def attention(prefix: str) -> None:
+        linear(f"{prefix}.q_proj", hidden, hidden)
+        linear(f"{prefix}.kv_down_proj", config.latent_dim, hidden)
+        linear(f"{prefix}.k_nope_up_proj", heads * nope_dim, config.latent_dim)
+        linear(f"{prefix}.k_rope_proj", rope_keys * rope_dim, hidden)
+        linear(f"{prefix}.v_up_proj", hidden, config.latent_dim)
+        linear(f"{prefix}.out_proj", hidden, hidden)
+
+    def feed_forward(prefix: str) -> None:
+        linear(f"{prefix}.gate_proj", config.dense_dim, hidden)
+        linear(f"{prefix}.up_proj", config.dense_dim, hidden)
+        linear(f"{prefix}.down_proj", hidden, config.dense_dim)
     linear("token_io.projection", config.vocab_size, hidden, bias=False)
     for index, kind in enumerate(config.layer_types):
         prefix = f"blocks.{index}"
@@ -93,18 +132,15 @@ def tiny_state(config: ModelConfig, seed: int = 0) -> dict[str, torch.Tensor]:
             state[f"{prefix}.mixer.conv_weight"] = conv
             state[f"{prefix}.mixer.conv_bias"] = 0.01 * torch.randn(hidden, generator=generator)
         else:
-            rope_dim = max(2, (head_dim // 2) // 2 * 2)
-            nope_dim = head_dim - rope_dim
-            linear(f"{prefix}.mixer.q_proj", hidden, hidden)
-            linear(f"{prefix}.mixer.kv_down_proj", config.latent_dim, hidden)
-            linear(f"{prefix}.mixer.k_nope_up_proj", heads * nope_dim, config.latent_dim)
-            linear(f"{prefix}.mixer.k_rope_proj", heads * rope_dim, hidden)
-            linear(f"{prefix}.mixer.v_up_proj", hidden, config.latent_dim)
-            linear(f"{prefix}.mixer.out_proj", hidden, hidden)
-        linear(f"{prefix}.ffn.gate_proj", config.dense_dim, hidden)
-        linear(f"{prefix}.ffn.up_proj", config.dense_dim, hidden)
-        linear(f"{prefix}.ffn.down_proj", hidden, config.dense_dim)
+            attention(f"{prefix}.mixer")
+        feed_forward(f"{prefix}.ffn")
     state["final_norm.weight"] = 1.0 + 0.1 * torch.randn(hidden, generator=generator)
+    if config.draft_depth:
+        for name in ("hidden_norm", "embedding_norm", "final_norm", "block.mixer_norm", "block.ffn_norm"):
+            state[f"mtp.{name}.weight"] = 1.0 + 0.1 * torch.randn(hidden, generator=generator)
+        linear("mtp.combine", hidden, 2 * hidden)
+        attention("mtp.block.mixer")
+        feed_forward("mtp.block.ffn")
     return state
 
 
@@ -116,8 +152,6 @@ def tiny_model(config: ModelConfig | None = None, seed: int = 0, device: str = "
 
 
 def tiny_tokenizer_file(path: Path) -> Path:
-    """A byte-level tokenizer without merges, written in the python backend format."""
-
     tokenizer = TernaryTokenizer()
     payload = {
         "format": "ivonar_tokenizer_v1",
@@ -167,7 +201,7 @@ def isolated_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.
 def engine() -> Engine:
     fake_stream.calls.clear()
     info = ModelInfo(
-        model_id="ivonar-nano",
+        model_id="ivonar-mini",
         path=Path("model.pt"),
         context_tokens=64,
         device="cpu",

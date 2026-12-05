@@ -27,8 +27,6 @@ class Chat:
 
 
 class ChatStore:
-    """Conversations as one JSON file each under a directory."""
-
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -102,7 +100,7 @@ class ChatStore:
     def drop_answer(self, chat_id: str) -> Chat:
         with self._lock:
             chat = self._read(chat_id)
-            while chat.messages and chat.messages[-1]["role"] == "assistant":
+            while chat.messages and chat.messages[-1]["role"] in {"assistant", "tool"}:
                 chat.messages.pop()
             chat.updated = self._now()
             self._write(chat)
