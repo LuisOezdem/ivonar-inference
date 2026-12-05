@@ -121,6 +121,7 @@ fn convert_block(config: &Config, block: Block) -> CpuBlock {
     }
 }
 
+#[derive(Clone)]
 struct MambaState {
     conv: Vec<f32>,
     real: Vec<f32>,
@@ -129,17 +130,20 @@ struct MambaState {
     mid: Option<[Vec<f32>; 4]>,
 }
 
+#[derive(Clone)]
 struct LatentCache {
     codes: Vec<i8>,
     scales: Vec<f32>,
     rope: Vec<f32>,
 }
 
+#[derive(Clone)]
 enum LayerState {
     Mamba(MambaState),
     Latent(LatentCache),
 }
 
+#[derive(Clone)]
 pub struct Session {
     states: Vec<LayerState>,
     draft_cache: Option<LatentCache>,

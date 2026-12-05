@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/ivonar-model", "crates/ivonar-cpu", "crates/ivonar-engine", "crates/ivonar-cuda", "crates/ivonar-server", "crates/ivonar"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.4.4"
 edition = "2021"
 license = "Apache-2.0"
 

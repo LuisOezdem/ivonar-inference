@@ -96,6 +96,8 @@ pub struct Engine {
     pub seed: Option<u64>,
     pub speculative: bool,
     pub gpu_session: std::sync::Mutex<Option<ivonar_cuda::CudaSession>>,
+    pub prompt_cache: std::sync::Mutex<Option<crate::stream::PromptCache>>,
+    pub clock_anchor: std::sync::Mutex<Option<i64>>,
     pub path: std::path::PathBuf,
     pub stage: String,
     pub step: i64,
@@ -109,7 +111,7 @@ fn last_user_index(messages: &[ChatMessage]) -> usize {
 impl Engine {
     pub fn new(model: Model, tokenizer: Tokenizer, defaults: Settings) -> Self {
         let context_tokens = model.config().seq_len;
-        Self { model, tokenizer, context_tokens, defaults, seed: None, speculative: true, gpu_session: std::sync::Mutex::new(None), path: std::path::PathBuf::new(), stage: String::new(), step: 0, lineup: String::new() }
+        Self { model, tokenizer, context_tokens, defaults, seed: None, speculative: true, gpu_session: std::sync::Mutex::new(None), prompt_cache: std::sync::Mutex::new(None), clock_anchor: std::sync::Mutex::new(None), path: std::path::PathBuf::new(), stage: String::new(), step: 0, lineup: String::new() }
     }
 
     pub fn describe(&self) -> EngineInfo {
@@ -127,6 +129,18 @@ impl Engine {
             cache_mode: self.model.cache_mode(),
             graph: self.model.graph(),
         }
+    }
+
+    pub fn prompt_moment(&self) -> Moment {
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let mut anchor = self.clock_anchor.lock().unwrap_or_else(|p| p.into_inner());
+        let keep = anchor.filter(|start| seconds - start < 3600 && start.div_euclid(86_400) == seconds.div_euclid(86_400));
+        let chosen = keep.unwrap_or(seconds);
+        *anchor = Some(chosen);
+        Moment::from_unix(chosen)
     }
 
     pub fn count_tokens(&self, text: &str) -> usize {
@@ -191,7 +205,7 @@ impl Engine {
         on_delta: &mut dyn FnMut(&str) -> bool,
     ) -> Result<GenerationResult> {
         let active = settings.validated(self.context_tokens)?;
-        let now = Moment::now();
+        let now = self.prompt_moment();
         let (kept, prompt, prompt_tokens, dropped) = self.fit_messages(messages, &active, tools, prefix, &now)?;
         let stop_ids: Vec<u32> = ANSWER_STOP_TOKENS.iter().filter_map(|t| self.tokenizer.special_id(t)).collect();
         let earlier = &kept[..last_user_index(&kept)];
@@ -246,7 +260,7 @@ impl Engine {
             }
             !halt
         };
-        stream_text(&self.model, &self.tokenizer, &options, rng, self.seed, self.speculative, &self.gpu_session, &mut |delta| {
+        stream_text(&self.model, &self.tokenizer, &options, rng, self.seed, self.speculative, &self.gpu_session, &self.prompt_cache, &mut |delta| {
             let keep = route(delta, &mut pieces, &mut result);
             if !keep {
                 stopped = true;
@@ -314,6 +328,7 @@ pub fn load_engine(model: &std::path::Path, tokenizer: Option<&std::path::Path>,
                 if device != "auto" {
                     return Err(error);
                 }
+                eprintln!("[WARN] the GPU could not be used ({error:#}); running on the CPU");
                 loaded = ivonar_model::load(model, &tokenizer_path)?;
                 Model::Cpu(ivonar_cpu::CpuModel::new(loaded.weights))
             }

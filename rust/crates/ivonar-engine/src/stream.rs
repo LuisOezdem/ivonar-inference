@@ -5,6 +5,12 @@ use ivonar_model::tokenizer::Tokenizer;
 use std::collections::{HashSet, VecDeque};
 
 pub const BURST: usize = 16;
+
+pub struct PromptCache {
+    pub ids: Vec<u32>,
+    pub session: Session,
+    pub logits: Vec<f32>,
+}
 const CALL_WINDOW: usize = 48;
 
 pub struct StreamOptions<'a> {
@@ -148,6 +154,7 @@ pub fn stream_text(
     seed: Option<u64>,
     speculate: bool,
     cache: &std::sync::Mutex<Option<ivonar_cuda::CudaSession>>,
+    prompt_cache: &std::sync::Mutex<Option<PromptCache>>,
     on_piece: &mut dyn FnMut(&str) -> bool,
 ) -> Result<usize> {
     if options.max_new_tokens == 0 {
@@ -184,8 +191,24 @@ pub fn stream_text(
             Driver::Device { model: cuda, session, speculate }
         }
         other => {
-            let mut session = other.session()?;
-            let prefill = other.forward(&mut session, &token_ids, false)?;
+            let cached = prompt_cache.lock().unwrap_or_else(|p| p.into_inner()).take();
+            let reuse = cached.filter(|c| token_ids.len() >= c.ids.len() && token_ids[..c.ids.len()] == c.ids[..]);
+            let (session, last_logits) = match reuse.and_then(|c| c.session.try_clone().map(|s| (s, c))) {
+                Some((mut session, cache)) if token_ids.len() > cache.ids.len() => {
+                    let step = other.forward(&mut session, &token_ids[cache.ids.len()..], false)?;
+                    (session, step.logits.into_iter().last().unwrap_or_default())
+                }
+                Some((session, cache)) => (session, cache.logits),
+                None => {
+                    let mut session = other.session()?;
+                    let prefill = other.forward(&mut session, &token_ids, false)?;
+                    (session, prefill.logits.into_iter().last().unwrap_or_default())
+                }
+            };
+            if let Some(snapshot) = session.try_clone() {
+                *prompt_cache.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(PromptCache { ids: token_ids.clone(), session: snapshot, logits: last_logits.clone() });
+            }
             let sampler = Sampler::new(
                 other.config().vocab_size,
                 options.temperature,
@@ -194,7 +217,7 @@ pub fn stream_text(
                 &penalized,
                 rng,
             );
-            Driver::Host { model: other, session, sampler, logits: prefill.logits.into_iter().last().unwrap_or_default() }
+            Driver::Host { model: other, session, sampler, logits: last_logits }
         }
     };
     let outcome = drive(&mut driver, tokenizer, options, &token_ids, max_context, endoftext, &stop_ids, &stop_list, on_piece);

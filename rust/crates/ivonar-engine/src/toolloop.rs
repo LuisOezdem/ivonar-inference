@@ -110,7 +110,7 @@ impl Engine {
                 return Ok(RunResult { result, rounds: 1, ..Default::default() });
             }
         };
-        let now = Moment::now();
+        let now = self.prompt_moment();
         let mut conversation: Vec<ChatMessage> = messages
             .iter()
             .map(|m| ChatMessage {

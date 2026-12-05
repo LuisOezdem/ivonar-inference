@@ -75,25 +75,33 @@ if [ "$os" = "Darwin" ]; then
 fi
 echo "Installed $INSTALL_DIR/ivonar"
 
-case ":$PATH:" in
-    *":$INSTALL_DIR:"*) ;;
-    *)
-        case "${SHELL:-}" in
-            */zsh) profile="$HOME/.zshrc" ;;
-            */bash) profile="$HOME/.bashrc" ;;
-            */fish) profile="$HOME/.config/fish/config.fish" ;;
-            *) profile="$HOME/.profile" ;;
-        esac
-        echo
-        echo "To run ivonar from any shell, add it to your PATH:"
-        if [ "${profile##*.}" = "fish" ]; then
-            echo "    echo 'fish_add_path $INSTALL_DIR' >> $profile"
-        else
-            echo "    echo 'export PATH=\"$INSTALL_DIR:\$PATH\"' >> $profile"
-        fi
-        echo
-        ;;
+if command -v uv >/dev/null 2>&1; then
+    uv tool uninstall ivonar-inference >/dev/null 2>&1 && echo "Removed the old Python version of Ivonar (uv)"
+fi
+for python in python3 python; do
+    if command -v "$python" >/dev/null 2>&1 && "$python" -m pip show ivonar-inference >/dev/null 2>&1; then
+        "$python" -m pip uninstall -y ivonar-inference >/dev/null 2>&1             || "$python" -m pip uninstall -y --break-system-packages ivonar-inference >/dev/null 2>&1
+        echo "Removed the old Python version of Ivonar ($python)"
+    fi
+done
+
+case "${SHELL:-}" in
+    */zsh) profile="$HOME/.zshrc" ;;
+    */bash) profile="$HOME/.bashrc" ;;
+    */fish) profile="$HOME/.config/fish/config.fish" ;;
+    *) profile="$HOME/.profile" ;;
 esac
+if ! grep -qs "$INSTALL_DIR" "$profile"; then
+    mkdir -p "$(dirname "$profile")"
+    if [ "${profile##*.}" = "fish" ]; then
+        echo "fish_add_path --prepend $INSTALL_DIR" >> "$profile"
+    else
+        echo "export PATH=\"$INSTALL_DIR:\$PATH\"" >> "$profile"
+    fi
+    echo "Added $INSTALL_DIR to your PATH in $profile (new terminals pick it up)"
+fi
+PATH="$INSTALL_DIR:$PATH"
+export PATH
 
 echo "Downloading Ivonar Mini (about 550 MB)"
 "$INSTALL_DIR/ivonar" pull || echo "The download did not finish; run 'ivonar pull' again later."

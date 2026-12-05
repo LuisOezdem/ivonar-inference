@@ -47,15 +47,34 @@ try {
     Remove-Item -Recurse -Force $Temp -ErrorAction SilentlyContinue
 }
 
+if (Get-Command uv -ErrorAction SilentlyContinue) {
+    $Tools = (& uv tool list 2>$null) -join "`n"
+    if ($Tools -match 'ivonar-inference') {
+        & uv tool uninstall ivonar-inference 2>$null | Out-Null
+        Write-Host 'Removed the old Python version of Ivonar (uv)'
+    }
+}
+foreach ($Python in @('py', 'python', 'python3')) {
+    if (Get-Command $Python -ErrorAction SilentlyContinue) {
+        & $Python -m pip show ivonar-inference 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            & $Python -m pip uninstall -y ivonar-inference 2>$null | Out-Null
+            Write-Host "Removed the old Python version of Ivonar ($Python)"
+        }
+    }
+}
+
+$Same = { param($Entry) $Entry.TrimEnd('\') -ieq $InstallDir.TrimEnd('\') }
 $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 if (-not $UserPath) { $UserPath = '' }
-$Entries = $UserPath -split ';' | Where-Object { $_ -ne '' }
-if ($Entries -notcontains $InstallDir) {
-    [Environment]::SetEnvironmentVariable('Path', (($Entries + $InstallDir) -join ';'), 'User')
-    Write-Host "Added $InstallDir to your user PATH (new terminals pick it up)"
-}
-if (($env:Path -split ';') -notcontains $InstallDir) {
-    $env:Path = "$InstallDir;$env:Path"
+$Entries = @($UserPath -split ';' | Where-Object { $_ -ne '' -and -not (& $Same $_) })
+[Environment]::SetEnvironmentVariable('Path', ((@($InstallDir) + $Entries) -join ';'), 'User')
+$env:Path = (@($InstallDir) + @($env:Path -split ';' | Where-Object { $_ -ne '' -and -not (& $Same $_) })) -join ';'
+
+$Found = Get-Command ivonar -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($Found -and $Found.Source -and ($Found.Source -ine $Exe)) {
+    Write-Host "Warning: 'ivonar' currently starts $($Found.Source), not this installation."
+    Write-Host "Remove or rename that file; until then start Ivonar with: & '$Exe' serve"
 }
 
 Write-Host 'Downloading Ivonar Mini (about 550 MB)'

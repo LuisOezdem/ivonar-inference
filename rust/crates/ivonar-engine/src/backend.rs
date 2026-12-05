@@ -18,6 +18,15 @@ pub struct Step {
     pub logits: Vec<Vec<f32>>,
 }
 
+impl Session {
+    pub fn try_clone(&self) -> Option<Session> {
+        match self {
+            Session::Cpu(session) => Some(Session::Cpu(session.clone())),
+            Session::Cuda(_) => None,
+        }
+    }
+}
+
 impl Model {
     pub fn config(&self) -> &Config {
         match self {

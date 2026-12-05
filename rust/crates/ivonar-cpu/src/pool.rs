@@ -1,14 +1,24 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 type Job = dyn Fn(usize, usize) + Sync;
 
+#[repr(align(128))]
+pub struct Padded<T>(pub T);
+
+impl<T> std::ops::Deref for Padded<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 struct Shared {
-    epoch: AtomicUsize,
-    remaining: AtomicUsize,
-    current: std::sync::atomic::AtomicPtr<()>,
-    sleepers: AtomicUsize,
+    epoch: Padded<AtomicUsize>,
+    current: Padded<AtomicPtr<()>>,
+    remaining: Padded<AtomicUsize>,
+    sleepers: Padded<AtomicUsize>,
     lock: Mutex<()>,
     wake: Condvar,
     stop: AtomicBool,
@@ -20,38 +30,49 @@ pub struct Pool {
     busy: Mutex<()>,
 }
 
-const SPIN: Duration = Duration::from_millis(5);
+const SPIN: Duration = Duration::from_micros(200);
+const YIELD: Duration = Duration::from_millis(5);
 
 struct JobBox {
     job: &'static Job,
 }
 
+fn wait_for_epoch(shared: &Shared, seen: usize) -> Option<usize> {
+    let started = Instant::now();
+    let mut spins = 0u32;
+    loop {
+        let epoch = shared.epoch.load(Ordering::Acquire);
+        if epoch != seen {
+            return Some(epoch);
+        }
+        if shared.stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        spins = spins.wrapping_add(1);
+        if spins % 128 != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let elapsed = started.elapsed();
+        if elapsed < SPIN {
+            std::hint::spin_loop();
+        } else if elapsed < YIELD {
+            std::thread::yield_now();
+        } else {
+            let guard = shared.lock.lock().unwrap();
+            shared.sleepers.fetch_add(1, Ordering::SeqCst);
+            if shared.epoch.load(Ordering::SeqCst) == seen && !shared.stop.load(Ordering::Acquire) {
+                let _unused = shared.wake.wait_timeout(guard, Duration::from_millis(200)).unwrap();
+            }
+            shared.sleepers.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 fn worker(shared: Arc<Shared>, index: usize, count: usize) {
     let mut seen = 0usize;
-    loop {
-        let started = Instant::now();
-        let mut spins = 0u32;
-        loop {
-            if shared.stop.load(Ordering::Acquire) {
-                return;
-            }
-            let epoch = shared.epoch.load(Ordering::Acquire);
-            if epoch != seen {
-                seen = epoch;
-                break;
-            }
-            spins = spins.wrapping_add(1);
-            if spins % 64 == 0 && started.elapsed() > SPIN {
-                let guard = shared.lock.lock().unwrap();
-                shared.sleepers.fetch_add(1, Ordering::SeqCst);
-                if shared.epoch.load(Ordering::SeqCst) == seen && !shared.stop.load(Ordering::Acquire) {
-                    let _unused = shared.wake.wait_timeout(guard, Duration::from_millis(200)).unwrap();
-                }
-                shared.sleepers.fetch_sub(1, Ordering::AcqRel);
-            } else {
-                std::hint::spin_loop();
-            }
-        }
+    while let Some(epoch) = wait_for_epoch(&shared, seen) {
+        seen = epoch;
         let pointer = shared.current.load(Ordering::Acquire) as *const JobBox;
         let job = unsafe { (*pointer).job };
         job(index, count);
@@ -62,10 +83,10 @@ fn worker(shared: Arc<Shared>, index: usize, count: usize) {
 impl Pool {
     fn new(threads: usize) -> Self {
         let shared = Arc::new(Shared {
-            epoch: AtomicUsize::new(0),
-            remaining: AtomicUsize::new(0),
-            current: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
-            sleepers: AtomicUsize::new(0),
+            epoch: Padded(AtomicUsize::new(0)),
+            current: Padded(AtomicPtr::new(std::ptr::null_mut())),
+            remaining: Padded(AtomicUsize::new(0)),
+            sleepers: Padded(AtomicUsize::new(0)),
             lock: Mutex::new(()),
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -106,8 +127,15 @@ impl Pool {
             shared.wake.notify_all();
         }
         job(0, count);
+        let started = Instant::now();
+        let mut spins = 0u32;
         while shared.remaining.load(Ordering::Acquire) != 0 {
-            std::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+            if spins % 128 == 0 && started.elapsed() > SPIN {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
         }
     }
 
@@ -118,6 +146,171 @@ impl Pool {
         let end = start + base + usize::from(index < extra);
         start..end
     }
+
+    pub fn steal<F: Fn(usize) + Sync>(&self, total: usize, body: F) {
+        if total == 0 {
+            return;
+        }
+        let count = self.threads().min(total);
+        if count == 1 {
+            for item in 0..total {
+                body(item);
+            }
+            return;
+        }
+        let cursors: Vec<Padded<AtomicUsize>> = (0..count).map(|index| Padded(AtomicUsize::new(Pool::split(total, index, count).start))).collect();
+        self.run(|index, _| {
+            if index >= count {
+                return;
+            }
+            for offset in 0..count {
+                let victim = (index + offset) % count;
+                let end = Pool::split(total, victim, count).end;
+                let cursor = &cursors[victim];
+                if cursor.load(Ordering::Relaxed) >= end {
+                    continue;
+                }
+                loop {
+                    let item = cursor.fetch_add(1, Ordering::Relaxed);
+                    if item >= end {
+                        break;
+                    }
+                    body(item);
+                }
+            }
+        });
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn physical_cores() -> Option<usize> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLogicalProcessorInformationEx(relationship: i32, buffer: *mut u8, length: *mut u32) -> i32;
+    }
+    let mut length = 0u32;
+    unsafe { GetLogicalProcessorInformationEx(0, std::ptr::null_mut(), &mut length) };
+    if length == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u64; (length as usize).div_ceil(8)];
+    if unsafe { GetLogicalProcessorInformationEx(0, buffer.as_mut_ptr() as *mut u8, &mut length) } == 0 {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr() as *const u8, length as usize) };
+    let mut classes = Vec::new();
+    let mut offset = 0usize;
+    while offset + 10 <= bytes.len() {
+        let relationship = u32::from_le_bytes(bytes[offset..offset + 4].try_into().ok()?);
+        let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().ok()?) as usize;
+        if size == 0 {
+            break;
+        }
+        if relationship == 0 {
+            classes.push(bytes[offset + 9]);
+        }
+        offset += size;
+    }
+    performance_cores(&classes)
+}
+
+#[cfg(target_os = "windows")]
+fn performance_cores(classes: &[u8]) -> Option<usize> {
+    let best = *classes.iter().max()?;
+    Some(classes.iter().filter(|class| **class == best).count())
+}
+
+#[cfg(target_os = "linux")]
+fn cpu_list(text: &str) -> Vec<usize> {
+    let mut cpus = Vec::new();
+    for part in text.trim().split(',') {
+        let mut ends = part.split('-');
+        let first = ends.next().and_then(|v| v.trim().parse::<usize>().ok());
+        let last = ends.next().and_then(|v| v.trim().parse::<usize>().ok());
+        match (first, last) {
+            (Some(a), Some(b)) if a <= b => cpus.extend(a..=b),
+            (Some(a), None) => cpus.push(a),
+            _ => {}
+        }
+    }
+    cpus
+}
+
+#[cfg(target_os = "linux")]
+fn physical_cores() -> Option<usize> {
+    use std::collections::HashSet;
+    let read = |path: String| std::fs::read_to_string(path).ok();
+    let online = read("/sys/devices/system/cpu/online".into()).map(|t| cpu_list(&t)).unwrap_or_default();
+    let performance = read("/sys/devices/cpu_core/cpus".into()).map(|t| cpu_list(&t)).filter(|cpus| !cpus.is_empty());
+    let candidates: Vec<usize> = match &performance {
+        Some(cpus) => cpus.iter().copied().filter(|cpu| online.is_empty() || online.contains(cpu)).collect(),
+        None => online,
+    };
+    let mut cores = HashSet::new();
+    for cpu in &candidates {
+        let base = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
+        let core = read(format!("{base}/core_id")).and_then(|v| v.trim().parse::<i64>().ok());
+        let package = read(format!("{base}/physical_package_id")).and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0);
+        match core {
+            Some(core) => {
+                cores.insert((package, core));
+            }
+            None => {
+                cores.clear();
+                break;
+            }
+        }
+    }
+    if !cores.is_empty() {
+        return Some(cores.len());
+    }
+    let info = read("/proc/cpuinfo".into())?;
+    let mut package = 0i64;
+    for line in info.lines() {
+        let mut parts = line.splitn(2, ':');
+        let key = parts.next().unwrap_or("").trim();
+        let value = parts.next().unwrap_or("").trim();
+        if key == "physical id" {
+            package = value.parse().unwrap_or(0);
+        } else if key == "core id" {
+            if let Ok(core) = value.parse::<i64>() {
+                cores.insert((package, core));
+            }
+        }
+    }
+    if cores.is_empty() {
+        None
+    } else {
+        Some(cores.len())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn physical_cores() -> Option<usize> {
+    extern "C" {
+        fn sysctlbyname(name: *const std::ffi::c_char, value: *mut std::ffi::c_void, length: *mut usize, new_value: *mut std::ffi::c_void, new_length: usize) -> i32;
+    }
+    let query = |name: &[u8]| -> Option<usize> {
+        let mut value = 0i32;
+        let mut length = std::mem::size_of::<i32>();
+        let status = unsafe { sysctlbyname(name.as_ptr() as *const std::ffi::c_char, &mut value as *mut i32 as *mut std::ffi::c_void, &mut length, std::ptr::null_mut(), 0) };
+        if status == 0 && value > 0 {
+            Some(value as usize)
+        } else {
+            None
+        }
+    };
+    query(b"hw.perflevel0.physicalcpu\0").or_else(|| query(b"hw.physicalcpu\0"))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+fn physical_cores() -> Option<usize> {
+    None
+}
+
+pub fn default_threads() -> usize {
+    let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    physical_cores().filter(|cores| *cores > 0).map(|cores| cores.min(logical)).unwrap_or(logical).max(1)
 }
 
 static POOL: OnceLock<Pool> = OnceLock::new();
@@ -126,8 +319,9 @@ pub fn pool() -> &'static Pool {
     POOL.get_or_init(|| {
         let threads = std::env::var("IVONAR_THREADS")
             .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or_else(default_threads);
         Pool::new(threads.max(1))
     })
 }
@@ -155,9 +349,43 @@ pub fn parallel_for<F: Fn(usize) + Sync>(total: usize, body: F) {
         body(0);
         return;
     }
-    pool().run(|index, count| {
-        for item in Pool::split(total, index, count) {
-            body(item);
+    pool().steal(total, body);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steal_visits_every_item_once() {
+        for total in [1usize, 2, 3, 7, 64, 1000] {
+            let hits: Vec<AtomicUsize> = (0..total).map(|_| AtomicUsize::new(0)).collect();
+            pool().steal(total, |item| {
+                hits[item].fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1), "total {total}");
         }
-    });
+    }
+
+    #[test]
+    fn default_threads_is_within_logical_count() {
+        let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let threads = default_threads();
+        assert!(threads >= 1 && threads <= logical);
+    }
+
+    #[test]
+    fn split_covers_range() {
+        for total in 0..50usize {
+            for count in 1..9usize {
+                let mut next = 0;
+                for index in 0..count {
+                    let range = Pool::split(total, index, count);
+                    assert_eq!(range.start, next);
+                    next = range.end;
+                }
+                assert_eq!(next, total);
+            }
+        }
+    }
 }
