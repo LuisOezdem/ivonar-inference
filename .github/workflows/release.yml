@@ -172,7 +172,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
-          fi
-          gh release upload "$TAG" assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          publish() {
+            if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes || return 1
+            fi
+            gh release upload "$TAG" assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          }
+          for attempt in 1 2 3 4 5; do
+            if publish; then
+              exit 0
+            fi
+            echo "publishing failed (attempt $attempt), retrying in 20 s"
+            sleep 20
+          done
+          exit 1
