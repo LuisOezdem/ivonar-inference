@@ -158,7 +158,41 @@ fn verify_model(args: &VerifyArgs, model_file: &Path) -> Result<(Vec<String>, bo
     Ok((lines, passed))
 }
 
+#[cfg(windows)]
+fn full_speed() {
+    #[repr(C)]
+    struct PowerThrottling {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn SetProcessInformation(process: *mut std::ffi::c_void, class: i32, information: *const std::ffi::c_void, size: u32) -> i32;
+        fn SetPriorityClass(process: *mut std::ffi::c_void, class: u32) -> i32;
+    }
+    const POWER_THROTTLING: i32 = 4;
+    const EXECUTION_SPEED: u32 = 0x1;
+    const IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+    const ABOVE_NORMAL: u32 = 0x8000;
+    unsafe {
+        let process = GetCurrentProcess();
+        for mask in [EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION, EXECUTION_SPEED] {
+            let state = PowerThrottling { version: 1, control_mask: mask, state_mask: 0 };
+            let size = std::mem::size_of::<PowerThrottling>() as u32;
+            if SetProcessInformation(process, POWER_THROTTLING, &state as *const PowerThrottling as *const std::ffi::c_void, size) != 0 {
+                break;
+            }
+        }
+        SetPriorityClass(process, ABOVE_NORMAL);
+    }
+}
+
+#[cfg(not(windows))]
+fn full_speed() {}
+
 fn main() -> Result<()> {
+    full_speed();
     let cli = Cli::parse();
     match cli.command {
         Command::User(command) => {
