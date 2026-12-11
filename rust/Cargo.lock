@@ -1010,7 +1010,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "ivonar"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -1022,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "ivonar-cpu"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "anyhow",
  "half",
@@ -1032,7 +1032,7 @@ dependencies = [
 
 [[package]]
 name = "ivonar-cuda"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "anyhow",
  "half",
@@ -1043,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "ivonar-engine"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "anyhow",
  "ivonar-cpu",
@@ -1055,7 +1055,7 @@ dependencies = [
 
 [[package]]
 name = "ivonar-model"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "anyhow",
  "half",
@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "ivonar-server"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "anyhow",
  "axum",
