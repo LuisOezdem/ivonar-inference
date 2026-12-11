@@ -1,6 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const BASE_SYSTEM: &str = "You are a friendly, helpful assistant. Answer the user's question directly and keep small talk short.";
+pub const BASE_SYSTEM: &str = "You are a friendly, helpful assistant. Answer the user's question and explain the important details.";
 pub const DATE_NOTE: &str = "The date below is only for reference.";
 pub const DATE_LINE: &str = "Current date: {date} ({weekday}), time {time} UTC";
 pub const FILLED_PREFIX: &str = "Current date: ";
