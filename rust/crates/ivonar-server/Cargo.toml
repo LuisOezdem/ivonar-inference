@@ -19,6 +19,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync",
 tokio-stream = "0.1"
 ureq = { version = "2", default-features = false, features = ["tls"] }
 getrandom = "0.3"
+zip.workspace = true
+lopdf = { version = "0.48", default-features = false }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

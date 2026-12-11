@@ -1,9 +1,10 @@
 use crate::backend::{Backend, GenerationResult, ModelInfo, RunEvent, RunResult};
 use crate::tooling::{self, ToolCall, Toolbox};
 use anyhow::{bail, Result};
-use ivonar_engine::{ChatMessage, Settings};
+use ivonar_engine::{ChatMessage, Settings, StreamEvent};
 use ivonar_model::tokenizer::{format_chat, Message};
 use std::sync::Mutex;
+use std::time::Duration;
 
 pub const ANSWER: &str = "Paris is the capital of France and it is lovely in spring.";
 
@@ -23,6 +24,8 @@ pub struct FakeEngine {
     pub defaults: Mutex<Settings>,
     pub calls: Mutex<Vec<Call>>,
     pub script: Mutex<Script>,
+    pub pace: Mutex<Option<(usize, Duration)>>,
+    pub unread: Mutex<Vec<usize>>,
 }
 
 pub fn words(text: &str) -> usize {
@@ -77,7 +80,7 @@ impl FakeEngine {
             step: 1,
             ..Default::default()
         };
-        Self { info, defaults: Mutex::new(defaults), calls: Mutex::new(Vec::new()), script: Mutex::new(script) }
+        Self { info, defaults: Mutex::new(defaults), calls: Mutex::new(Vec::new()), script: Mutex::new(script), pace: Mutex::new(None), unread: Mutex::new(Vec::new()) }
     }
 
     pub fn with_lineup(mut self, lineup: &str) -> Self {
@@ -97,6 +100,27 @@ impl FakeEngine {
         *self.script.lock().unwrap() = Script::Answers(answers.iter().map(|a| a.to_string()).collect());
     }
 
+    pub fn set_pace(&self, pace: Option<(usize, Duration)>) {
+        *self.pace.lock().unwrap() = pace;
+    }
+
+    pub fn unread(&self) -> Vec<usize> {
+        self.unread.lock().unwrap().clone()
+    }
+
+    fn read(&self, total: usize, on_event: &mut dyn FnMut(StreamEvent) -> bool) -> bool {
+        let Some((step, pause)) = *self.pace.lock().unwrap() else {
+            return true;
+        };
+        let mut done = 0;
+        while done < total && on_event(StreamEvent::Reading { done, total }) {
+            std::thread::sleep(pause);
+            done += step;
+        }
+        self.unread.lock().unwrap().push(total.saturating_sub(done));
+        done >= total
+    }
+
     fn pieces(&self, settings: &Settings) -> Vec<String> {
         let mut script = self.script.lock().unwrap();
         match &mut *script {
@@ -114,13 +138,14 @@ impl FakeEngine {
         }
     }
 
-    fn generate(&self, messages: &[ChatMessage], settings: &Settings, tools: &[String], prefix: &str, cut_calls: bool, on_delta: &mut dyn FnMut(&str) -> bool) -> Result<GenerationResult> {
+    fn generate(&self, messages: &[ChatMessage], settings: &Settings, tools: &[String], prefix: &str, cut_calls: bool, on_event: &mut dyn FnMut(StreamEvent) -> bool) -> Result<GenerationResult> {
         let active = settings.validated(self.info.context_tokens)?;
         let (_, prompt, prompt_tokens, dropped) = fit_words(messages, &active, tools, prefix, self.info.context_tokens)?;
         self.calls.lock().unwrap().push(Call { prompt, settings: active.clone() });
         let mut text = String::new();
         let mut stop_hit = None;
-        for piece in self.pieces(&active) {
+        let pieces = if self.read(prompt_tokens, on_event) { self.pieces(&active) } else { Vec::new() };
+        for piece in pieces {
             let mut piece = piece;
             if cut_calls {
                 let joined = format!("{text}{piece}");
@@ -132,7 +157,7 @@ impl FakeEngine {
             }
             if !piece.is_empty() {
                 text.push_str(&piece);
-                if !on_delta(&piece) {
+                if !on_event(StreamEvent::Text(&piece)) {
                     break;
                 }
             }
@@ -177,12 +202,15 @@ impl Backend for FakeEngine {
     }
 
     fn stream(&self, messages: &[ChatMessage], settings: &Settings, _forbid_tool_calls: bool, on_delta: &mut dyn FnMut(&str) -> bool) -> Result<GenerationResult> {
-        self.generate(messages, settings, &[], "", false, on_delta)
+        self.generate(messages, settings, &[], "", false, &mut |event| match event {
+            StreamEvent::Text(delta) => on_delta(delta),
+            StreamEvent::Reading { .. } => true,
+        })
     }
 
     fn run(&self, messages: &[ChatMessage], settings: &Settings, toolbox: Option<&Toolbox>, on_event: &mut dyn FnMut(RunEvent) -> bool) -> Result<RunResult> {
         let Some(toolbox) = toolbox.filter(|t| tooling::active(t)) else {
-            let result = self.generate(messages, settings, &[], "", false, &mut |delta| on_event(RunEvent::Delta(delta.to_string())))?;
+            let result = self.generate(messages, settings, &[], "", false, &mut |event| on_event(event.into()))?;
             return Ok(RunResult { result, tool_calls: Vec::new(), final_answer: None, turns: Vec::new(), rounds: 1 });
         };
         let mut conversation = messages.to_vec();
@@ -197,9 +225,11 @@ impl Backend for FakeEngine {
                 break;
             }
             let mut open = true;
-            let part = self.generate(&conversation, settings, &lines, &prefix, !last, &mut |delta| {
-                text.push_str(delta);
-                open = on_event(RunEvent::Delta(delta.to_string()));
+            let part = self.generate(&conversation, settings, &lines, &prefix, !last, &mut |event| {
+                if let StreamEvent::Text(delta) = event {
+                    text.push_str(delta);
+                }
+                open = on_event(event.into());
                 open
             })?;
             prefix.clear();

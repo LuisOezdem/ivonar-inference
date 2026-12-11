@@ -1,7 +1,7 @@
 use anyhow::Result;
 use ivonar_engine::engine::ANSWER_STOP_TOKENS;
 use ivonar_engine::generate::Rng;
-use ivonar_engine::stream::{stream_tokens, StreamOptions, DRAFT_HITS, DRAFT_STEPS};
+use ivonar_engine::stream::{stream_tokens, StreamEvent, StreamOptions, DRAFT_HITS, DRAFT_STEPS};
 use ivonar_engine::{load_engine, ChatMessage, Settings};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -92,11 +92,13 @@ fn main() -> Result<()> {
         let mut text = String::new();
         let started = Instant::now();
         let mut first: Option<f64> = None;
-        stream_tokens(&engine.model, &engine.tokenizer, &options, rng, engine.seed, engine.speculative, &engine.gpu_session, &engine.prompt_cache, None, &mut |piece| {
-            if first.is_none() {
-                first = Some(started.elapsed().as_secs_f64());
+        stream_tokens(&engine.model, &engine.tokenizer, &options, rng, engine.seed, engine.speculative, &engine.gpu_session, &engine.prompt_cache, None, &mut |event| {
+            if let StreamEvent::Text(piece) = event {
+                if first.is_none() {
+                    first = Some(started.elapsed().as_secs_f64());
+                }
+                text.push_str(piece);
             }
-            text.push_str(piece);
             true
         }, Some(&mut ids))?;
         let seconds = started.elapsed().as_secs_f64();

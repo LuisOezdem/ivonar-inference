@@ -4,7 +4,7 @@ use crate::settings::model_defaults;
 use crate::tooling::{self, Toolbox};
 use anyhow::{bail, Result};
 use ivonar_engine::clock::Moment;
-use ivonar_engine::{load_engine, ChatMessage, Engine, Settings};
+use ivonar_engine::{load_engine, ChatMessage, Engine, Settings, StreamEvent};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -83,7 +83,10 @@ impl Backend for EngineBackend {
 
     fn stream(&self, messages: &[ChatMessage], settings: &Settings, forbid_tool_calls: bool, on_delta: &mut dyn FnMut(&str) -> bool) -> Result<GenerationResult> {
         let _guard = self.gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.engine.stream(messages, settings, &[], "", false, forbid_tool_calls, on_delta)
+        self.engine.stream(messages, settings, &[], "", false, forbid_tool_calls, &mut |event| match event {
+            StreamEvent::Text(delta) => on_delta(delta),
+            StreamEvent::Reading { .. } => true,
+        })
     }
 
     fn run(&self, messages: &[ChatMessage], settings: &Settings, toolbox: Option<&Toolbox>, on_event: &mut dyn FnMut(RunEvent) -> bool) -> Result<RunResult> {

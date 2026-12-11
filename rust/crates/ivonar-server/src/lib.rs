@@ -2,6 +2,7 @@ pub mod backend;
 pub mod cli;
 pub mod download;
 pub mod engine_backend;
+pub mod extract;
 pub mod paths;
 pub mod protocol;
 pub mod pyjson;
@@ -18,6 +19,8 @@ mod fake;
 mod server_tests;
 #[cfg(test)]
 mod cli_tests;
+#[cfg(test)]
+mod extract_tests;
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")

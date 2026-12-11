@@ -251,7 +251,7 @@ fn terminal_chat_answers_runs_commands_and_keeps_turns() {
     assert!(output.contains("[INFO] max_tokens=1024 temperature=0.9 top_k=3 repetition_penalty=1.1 no_repeat_ngram_size=0"));
     assert!(output.contains("[INFO] top_k needs a int value"));
     assert!(output.contains("[INFO] ivonar-mini: max_tokens=1024 temperature=0.9"));
-    assert!(output.contains("[INFO] system: Your name is Ivonar."));
+    assert!(output.contains("[INFO] system: You are a friendly, helpful assistant."));
     assert!(output.contains("[INFO] System message set."));
     assert!(output.contains("  * ivonar-mini"));
     assert!(output.contains("[INFO] unknown command, /help lists them"));

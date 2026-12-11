@@ -1,6 +1,6 @@
 use crate::clock::{fill_date, Moment};
-use crate::generate::{Rng, StopCut, ToolCut};
-use crate::stream::{stream_text, StreamOptions};
+use crate::generate::{ReplayGuard, Rng, StopCut, ToolCut};
+use crate::stream::{stream_text, StreamEvent, StreamOptions};
 use anyhow::{bail, Result};
 use crate::backend::Model;
 use ivonar_cuda::CudaModel;
@@ -109,6 +109,25 @@ fn last_user_index(messages: &[ChatMessage]) -> usize {
     messages.iter().enumerate().filter(|(_, m)| m.role == "user").map(|(i, _)| i).max().unwrap_or(0)
 }
 
+pub const TRIM_STEPS: usize = 8;
+pub const REPLAY_PENALTY: f32 = 1.2;
+
+pub fn trim_count(costs: &[usize], overflow: usize, step: usize) -> usize {
+    let target = overflow.div_ceil(step.max(1)) * step.max(1);
+    let mut total = 0usize;
+    let mut enough = None;
+    for (index, cost) in costs.iter().enumerate() {
+        total += cost;
+        if total >= target {
+            return index + 1;
+        }
+        if enough.is_none() && total >= overflow {
+            enough = Some(index + 1);
+        }
+    }
+    enough.unwrap_or(costs.len())
+}
+
 impl Engine {
     pub fn new(model: Model, tokenizer: Tokenizer, defaults: Settings) -> Self {
         let context_tokens = model.config().seq_len;
@@ -180,6 +199,7 @@ impl Engine {
             })
             .collect();
         let mut dropped = 0;
+        let mut planned = false;
         loop {
             let rendered: Vec<Message> = kept.iter().map(|m| Message { role: m.role.clone(), content: m.content.clone() }).collect();
             let prompt = format_chat(&rendered, tools, prefix)?;
@@ -200,11 +220,29 @@ impl Engine {
                 );
             }
             let first = droppable[0];
-            kept.remove(first);
-            dropped += 1;
-            while first < last_user_index(&kept) && (kept[first].role == "assistant" || kept[first].role == "tool") {
+            let mut turns = 1;
+            if !planned {
+                planned = true;
+                let mut costs: Vec<usize> = Vec::new();
+                for index in first..newest {
+                    let cost = self.count_tokens(&kept[index].content) + 3;
+                    match costs.last_mut() {
+                        Some(last) if kept[index].role == "assistant" || kept[index].role == "tool" => *last += cost,
+                        _ => costs.push(cost),
+                    }
+                }
+                turns = trim_count(&costs, prompt_tokens + settings.max_tokens - self.context_tokens, self.context_tokens / TRIM_STEPS);
+            }
+            for _ in 0..turns {
+                if first >= last_user_index(&kept) {
+                    break;
+                }
                 kept.remove(first);
                 dropped += 1;
+                while first < last_user_index(&kept) && (kept[first].role == "assistant" || kept[first].role == "tool") {
+                    kept.remove(first);
+                    dropped += 1;
+                }
             }
         }
     }
@@ -218,7 +256,7 @@ impl Engine {
         prefix: &str,
         tool_calls: bool,
         forbid_tool_calls: bool,
-        on_delta: &mut dyn FnMut(&str) -> bool,
+        on_event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<GenerationResult> {
         let active = settings.validated(self.context_tokens)?;
         let now = self.prompt_moment();
@@ -229,18 +267,7 @@ impl Engine {
         let penalized: String = previous.chars().take(2000).collect();
         let mut result = GenerationResult { prompt_tokens, dropped_messages: dropped, finish_reason: "stop".into(), ..Default::default() };
         let started = Instant::now();
-        let mut pieces: Vec<String> = Vec::new();
-        let mut tool_cut = ToolCut::default();
-        let mut stop_cut = StopCut::new(&active.stop);
-        let mut stopped = false;
-        let mut emit = |piece: &str, pieces: &mut Vec<String>, result: &mut GenerationResult| -> bool {
-            if pieces.is_empty() {
-                result.first_token_seconds = started.elapsed().as_secs_f64();
-            }
-            pieces.push(piece.to_string());
-            on_delta(piece)
-        };
-        let options = StreamOptions {
+        let mut options = StreamOptions {
             prompt: &prompt,
             max_new_tokens: active.max_tokens,
             temperature: active.temperature,
@@ -253,12 +280,65 @@ impl Engine {
             answer_prefix: prefix,
             forbid_tool_calls,
         };
-        let rng = self.seed.map(Rng::seeded).unwrap_or_else(Rng::from_time);
+        let varied = prefix.is_empty() && active.repetition_penalty == self.defaults.repetition_penalty && active.repetition_penalty < REPLAY_PENALTY;
+        let answers: Vec<&str> = earlier.iter().filter(|m| varied && m.role == "assistant").map(|m| m.content.as_str()).collect();
+        let said = answers.join(" ");
         let base_tokens = self.base_tokens(&prompt);
-        let mut route = |delta: &str, pieces: &mut Vec<String>, result: &mut GenerationResult| -> bool {
+        if self.attempt(&options, &active.stop, base_tokens, &mut ReplayGuard::new(&answers), started, &mut result, on_event)? {
+            options.penalized_text = &said;
+            options.repetition_penalty = REPLAY_PENALTY;
+            self.attempt(&options, &active.stop, base_tokens, &mut ReplayGuard::new(&[]), started, &mut result, on_event)?;
+        }
+        result.seconds = started.elapsed().as_secs_f64();
+        result.completion_tokens = self.count_tokens(&result.text);
+        if result.stop_hit.is_none() && result.completion_tokens >= active.max_tokens {
+            result.finish_reason = "length".into();
+        }
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attempt(
+        &self,
+        options: &StreamOptions,
+        stops: &[String],
+        base_tokens: usize,
+        guard: &mut ReplayGuard,
+        started: Instant,
+        result: &mut GenerationResult,
+        on_event: &mut dyn FnMut(StreamEvent) -> bool,
+    ) -> Result<bool> {
+        let mut pieces: Vec<String> = Vec::new();
+        let mut tool_cut = ToolCut::default();
+        let mut stop_cut = StopCut::new(stops);
+        let mut stopped = false;
+        let mut replayed = false;
+        let mut first = result.first_token_seconds;
+        let mut send = |out: Vec<String>, pieces: &mut Vec<String>, on_event: &mut dyn FnMut(StreamEvent) -> bool| -> bool {
+            for item in out {
+                if pieces.is_empty() {
+                    first = started.elapsed().as_secs_f64();
+                }
+                let keep = on_event(StreamEvent::Text(&item));
+                pieces.push(item);
+                if !keep {
+                    return false;
+                }
+            }
+            true
+        };
+        let mut emit = |piece: &str, pieces: &mut Vec<String>, on_event: &mut dyn FnMut(StreamEvent) -> bool| -> bool {
+            let mut out = Vec::new();
+            if guard.push(piece, &mut out) {
+                replayed = true;
+                return false;
+            }
+            send(out, pieces, on_event)
+        };
+        let mut route = |delta: &str, pieces: &mut Vec<String>, on_event: &mut dyn FnMut(StreamEvent) -> bool| -> bool {
             let mut first_stage = Vec::new();
             let mut halt = false;
-            if tool_calls {
+            if options.tool_calls {
                 halt = tool_cut.push(delta, &mut first_stage);
             } else {
                 first_stage.push(delta.to_string());
@@ -267,7 +347,7 @@ impl Engine {
                 let mut second = Vec::new();
                 let stop_now = stop_cut.push(&item, &mut second);
                 for out in second {
-                    if !emit(&out, pieces, result) {
+                    if !emit(&out, pieces, on_event) {
                         return false;
                     }
                 }
@@ -277,8 +357,12 @@ impl Engine {
             }
             !halt
         };
-        stream_text(&self.model, &self.tokenizer, &options, rng, self.seed, self.speculative, &self.gpu_session, &self.prompt_cache, Some((&self.base_cache, base_tokens)), &mut |delta| {
-            let keep = route(delta, &mut pieces, &mut result);
+        let rng = self.seed.map(Rng::seeded).unwrap_or_else(Rng::from_time);
+        stream_text(&self.model, &self.tokenizer, options, rng, self.seed, self.speculative, &self.gpu_session, &self.prompt_cache, Some((&self.base_cache, base_tokens)), &mut |event| {
+            let keep = match event {
+                StreamEvent::Text(delta) => route(delta, &mut pieces, on_event),
+                reading => on_event(reading),
+            };
             if !keep {
                 stopped = true;
             }
@@ -286,38 +370,42 @@ impl Engine {
         })?;
         if !stopped {
             let mut tail = Vec::new();
-            if tool_calls {
+            if options.tool_calls {
                 tool_cut.finish(&mut tail);
             }
             for item in tail {
                 let mut second = Vec::new();
                 if stop_cut.push(&item, &mut second) {
                     for out in second {
-                        emit(&out, &mut pieces, &mut result);
+                        emit(&out, &mut pieces, on_event);
                     }
                     stopped = true;
                     break;
                 }
                 for out in second {
-                    emit(&out, &mut pieces, &mut result);
+                    emit(&out, &mut pieces, on_event);
                 }
             }
             if !stopped {
                 let mut rest = Vec::new();
                 stop_cut.finish(&mut rest);
                 for out in rest {
-                    emit(&out, &mut pieces, &mut result);
+                    emit(&out, &mut pieces, on_event);
                 }
             }
         }
-        result.seconds = started.elapsed().as_secs_f64();
-        result.text = pieces.concat();
-        result.completion_tokens = self.count_tokens(&result.text);
-        result.stop_hit = if tool_cut.hit { Some(crate::generate::TOOL_CLOSE.to_string()) } else { stop_cut.hit.clone() };
-        if result.stop_hit.is_none() && result.completion_tokens >= active.max_tokens {
-            result.finish_reason = "length".into();
+        if !replayed {
+            let mut out = Vec::new();
+            replayed = guard.finish(&mut out);
+            send(out, &mut pieces, on_event);
         }
-        Ok(result)
+        if replayed {
+            return Ok(true);
+        }
+        result.first_token_seconds = first;
+        result.text = pieces.concat();
+        result.stop_hit = if tool_cut.hit { Some(crate::generate::TOOL_CLOSE.to_string()) } else { stop_cut.hit.clone() };
+        Ok(false)
     }
 
     pub fn complete(&self, messages: &[ChatMessage], settings: &Settings) -> Result<GenerationResult> {
@@ -360,4 +448,28 @@ pub fn load_engine(model: &std::path::Path, tokenizer: Option<&std::path::Path>,
     engine.step = loaded.step;
     engine.lineup = lineup;
     Ok(engine)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trimming_cuts_in_steps_and_keeps_the_cut_while_a_chat_grows() {
+        let costs = [300usize, 500, 200, 400, 100, 600, 250];
+        assert_eq!(trim_count(&costs, 1, 1000), 3);
+        assert_eq!(trim_count(&costs, 700, 1000), 3);
+        assert_eq!(trim_count(&costs, 1000, 1000), 3);
+        assert_eq!(trim_count(&costs, 1001, 1000), 6);
+        assert_eq!(trim_count(&costs, 2100, 1000), 6);
+        assert_eq!(trim_count(&costs, 2200, 1000), 7);
+        assert_eq!(trim_count(&costs, 9000, 1000), 7);
+        assert_eq!(trim_count(&costs, 250, 0), 1);
+        assert_eq!(trim_count(&[], 10, 1000), 0);
+        let mut grown = costs.to_vec();
+        for extra in 1..=9 {
+            grown.push(77);
+            assert_eq!(trim_count(&grown, 300 + 77 * extra, 1000), 3);
+        }
+    }
 }

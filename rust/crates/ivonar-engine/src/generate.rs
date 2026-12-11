@@ -398,6 +398,60 @@ impl StopCut {
     }
 }
 
+pub const REPLAY_MIN: usize = 32;
+pub const REPLAY_HOLD: usize = 96;
+
+pub struct ReplayGuard {
+    earlier: Vec<String>,
+    held: String,
+    open: bool,
+}
+
+impl ReplayGuard {
+    pub fn new(earlier: &[&str]) -> Self {
+        let earlier: Vec<String> = earlier
+            .iter()
+            .map(|text| text.trim())
+            .filter(|text| text.chars().count() >= REPLAY_MIN && !text.to_lowercase().starts_with(OPEN_TAG))
+            .map(|text| text.to_string())
+            .collect();
+        Self { open: !earlier.is_empty(), earlier, held: String::new() }
+    }
+
+    pub fn push(&mut self, piece: &str, out: &mut Vec<String>) -> bool {
+        if !self.open {
+            out.push(piece.to_string());
+            return false;
+        }
+        self.held.push_str(piece);
+        let text = self.held.trim_start();
+        let size = text.chars().count();
+        if self.earlier.iter().any(|old| text.starts_with(old.as_str()) || (size >= REPLAY_HOLD && old.starts_with(text))) {
+            return true;
+        }
+        if !self.earlier.iter().any(|old| old.starts_with(text)) {
+            self.open = false;
+            out.push(std::mem::take(&mut self.held));
+        }
+        false
+    }
+
+    pub fn finish(&mut self, out: &mut Vec<String>) -> bool {
+        if !self.open {
+            return false;
+        }
+        self.open = false;
+        let text = self.held.trim();
+        if text.chars().count() >= REPLAY_MIN && self.earlier.iter().any(|old| old.starts_with(text)) {
+            return true;
+        }
+        if !self.held.is_empty() {
+            out.push(std::mem::take(&mut self.held));
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,6 +517,36 @@ mod tests {
         let text = SpanGuard::new("The result", false);
         assert!(!ban.rejects(&text, 3, ""));
         assert!(!ban.rejects(&text, 10, " is 4."));
+    }
+
+    fn run_replay(earlier: &[&str], deltas: &[&str]) -> (String, bool) {
+        let mut guard = ReplayGuard::new(earlier);
+        let mut out = Vec::new();
+        for delta in deltas {
+            if guard.push(delta, &mut out) {
+                return (out.concat(), true);
+            }
+        }
+        let replayed = guard.finish(&mut out);
+        (out.concat(), replayed)
+    }
+
+    #[test]
+    fn replay_guard_holds_back_only_a_verbatim_copy_of_an_earlier_answer() {
+        let joke = "Why did the clock get a promotion? Because it was always on time!";
+        let long = "The water cycle describes how water moves between the oceans, the air and the land, again and again, driven by the heat of the sun.";
+        assert_eq!(run_replay(&[joke], &["Why did", " the clock get a promotion?", " Because it was always on time!"]), (String::new(), true));
+        assert_eq!(run_replay(&[joke], &["  Why did the clock get a promotion?", " Because it was always on time!", " Ha!"]), (String::new(), true));
+        assert_eq!(run_replay(&[joke], &["Why did the clock get a promotion? Because it was always"]), (String::new(), true));
+        assert_eq!(run_replay(&[long], &[&long[..40], &long[40..100]]), (String::new(), true));
+        assert_eq!(run_replay(&[joke], &["Why did", " the chicken", " cross the road?"]), ("Why did the chicken cross the road?".to_string(), false));
+        assert_eq!(run_replay(&[joke], &["Why did the clock"]), ("Why did the clock".to_string(), false));
+        assert_eq!(run_replay(&["Paris."], &["Paris."]), ("Paris.".to_string(), false));
+        assert_eq!(run_replay(&[], &["anything", " at all"]), ("anything at all".to_string(), false));
+        let call = "<tool_call>
+{\"name\": \"calculator\", \"arguments\": {\"expression\": \"1 + 1\"}}
+</tool_call>";
+        assert_eq!(run_replay(&[call], &[call]), (call.to_string(), false));
     }
 
     #[test]

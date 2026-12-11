@@ -45,6 +45,8 @@ Laptop CPUs and consumer GPUs are slower than these server parts; the memory nee
 
 Models are stored in `~/.ivonar/models/<name>/`. Use `--model` to pick one and `--device cpu` or `--device cuda` to override the automatic choice.
 
+The chat page takes PDF, DOCX and text files as attachments. Their text is read on your computer by `POST /api/extract` (up to 20 MB per file, the first 200,000 characters are used). Scanned PDFs without a text layer and password-protected PDFs are not supported.
+
 ## API
 
 `ivonar serve` speaks the OpenAI protocol, including streaming and tool calls:

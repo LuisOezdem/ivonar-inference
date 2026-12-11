@@ -1,12 +1,13 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const BASE_SYSTEM: &str = "Your name is Ivonar. Give a helpful answer to what the user writes.";
+pub const BASE_SYSTEM: &str = "You are a friendly, helpful assistant. Answer the user's question directly and keep small talk short.";
+pub const DATE_NOTE: &str = "The date below is only for reference.";
 pub const DATE_LINE: &str = "Current date: {date} ({weekday}), time {time} UTC";
 pub const FILLED_PREFIX: &str = "Current date: ";
 pub const WEEKDAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 
 pub fn default_system() -> String {
-    format!("{BASE_SYSTEM}\n{DATE_LINE}")
+    format!("{BASE_SYSTEM} {DATE_NOTE}\n{DATE_LINE}")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +84,7 @@ pub fn fill_date(text: &str, now: &Moment) -> String {
 }
 
 pub fn without_date(text: &str) -> String {
-    text.replace(&format!("\n{DATE_LINE}"), "").replace(DATE_LINE, "").trim().to_string()
+    text.replace(&format!(" {DATE_NOTE}\n{DATE_LINE}"), "").replace(&format!("\n{DATE_LINE}"), "").replace(DATE_LINE, "").trim().to_string()
 }
 
 #[cfg(test)]
@@ -103,9 +104,10 @@ mod tests {
     fn the_date_line_is_filled_once() {
         let now = Moment { year: 2026, month: 12, day: 2, hour: 14, minute: 5, weekday: 2 };
         let filled = fill_date(&default_system(), &now);
-        assert_eq!(filled, format!("{BASE_SYSTEM}\nCurrent date: 2026-12-02 (Wednesday), time 14:05 UTC"));
+        assert_eq!(filled, format!("{BASE_SYSTEM} {DATE_NOTE}\nCurrent date: 2026-12-02 (Wednesday), time 14:05 UTC"));
         let own = format!("{}\nCurrent date: 2026-12-03 (Thursday), time 09:30 UTC", default_system());
         assert!(!fill_date(&own, &now).contains("{date}"));
         assert_eq!(without_date(&default_system()), BASE_SYSTEM);
+        assert_eq!(without_date(&format!("Be brief.\n{DATE_LINE}")), "Be brief.");
     }
 }

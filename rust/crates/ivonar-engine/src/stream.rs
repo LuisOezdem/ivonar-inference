@@ -4,12 +4,21 @@ use anyhow::{bail, Result};
 use ivonar_model::tokenizer::Tokenizer;
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 pub const BURST: usize = 16;
 pub static DRAFT_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static DRAFT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub const DRAFT_BACKLOG: usize = 256;
+pub const READING_MIN: usize = 512;
+pub const READING_PAUSE: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy)]
+pub enum StreamEvent<'a> {
+    Reading { done: usize, total: usize },
+    Text(&'a str),
+}
 
 #[derive(Clone, Default)]
 pub struct DraftSync {
@@ -62,6 +71,7 @@ pub struct PromptCache {
     pub session: Session,
     pub logits: Vec<f32>,
     pub draft: Option<DraftSync>,
+    pub answer: Option<Box<PromptCache>>,
 }
 
 struct Ahead {
@@ -83,19 +93,38 @@ struct Host<'a> {
     sampler: Sampler,
     logits: Vec<f32>,
     lookahead: Option<Lookahead>,
+    fed: Vec<u32>,
 }
 
-fn prefill(model: &Model, session: &mut Session, tokens: &[u32], mut sync: Option<&mut DraftSync>, width: usize) -> Result<Vec<f32>> {
-    let mut logits = Vec::new();
+fn prefill(
+    model: &Model,
+    session: &mut Session,
+    tokens: &[u32],
+    mut sync: Option<&mut DraftSync>,
+    width: usize,
+    logits: &mut Vec<f32>,
+    around: (usize, usize),
+    on_event: &mut dyn FnMut(StreamEvent) -> bool,
+) -> Result<usize> {
+    let total = around.0 + tokens.len() + around.1;
+    let mut due = (total >= READING_MIN).then(Instant::now);
+    let mut done = 0;
     for slice in tokens.chunks(ivonar_cpu::PREFILL_SLICE) {
+        if due.is_some_and(|due| Instant::now() >= due) {
+            due = Some(Instant::now() + READING_PAUSE);
+            if !on_event(StreamEvent::Reading { done: around.0 + done, total }) {
+                break;
+            }
+        }
         let step = model.forward(session, slice, false)?;
         if let Some(sync) = sync.as_mut() {
             sync.absorb(slice, &step.hidden, width);
             sync.flush(model, session)?;
         }
-        logits = step.logits.into_iter().last().unwrap_or_default();
+        *logits = step.logits.into_iter().last().unwrap_or_default();
+        done += slice.len();
     }
-    Ok(logits)
+    Ok(done)
 }
 
 fn argmax(values: &[f32]) -> u32 {
@@ -110,6 +139,7 @@ fn argmax(values: &[f32]) -> u32 {
 
 impl Host<'_> {
     fn step(&mut self, token: u32, pair: bool) -> Result<()> {
+        self.fed.push(token);
         let Some(state) = self.lookahead.as_mut() else {
             let step = self.model.forward(&mut self.session, &[token], false)?;
             self.logits = step.logits.into_iter().last().unwrap_or_default();
@@ -151,6 +181,27 @@ impl Host<'_> {
         state.sync.last = step.hidden;
         Ok(())
     }
+
+    fn settle(mut self, prompt: &[u32]) -> Result<PromptCache> {
+        let draft = match self.lookahead.take() {
+            Some(mut state) => {
+                if let Some(ahead) = state.ahead.take() {
+                    self.model.undo_second(&mut self.session, ahead.position)?;
+                }
+                Some(state.sync)
+            }
+            None => None,
+        };
+        let mut ids = prompt.to_vec();
+        ids.extend_from_slice(&self.fed);
+        Ok(PromptCache { ids, session: self.session, logits: self.logits, draft, answer: None })
+    }
+}
+
+fn continues(cache: &PromptCache, tokens: &[u32], drafting: bool) -> bool {
+    tokens.len() >= cache.ids.len()
+        && tokens[..cache.ids.len()] == cache.ids[..]
+        && (!drafting || cache.draft.as_ref().is_some_and(|sync| sync.matches(&cache.session)))
 }
 const CALL_WINDOW: usize = 48;
 
@@ -300,9 +351,9 @@ pub fn stream_text(
     cache: &std::sync::Mutex<Option<ivonar_cuda::CudaSession>>,
     prompt_cache: &std::sync::Mutex<Option<PromptCache>>,
     base: Option<(&std::sync::Mutex<Option<PromptCache>>, usize)>,
-    on_piece: &mut dyn FnMut(&str) -> bool,
+    on_event: &mut dyn FnMut(StreamEvent) -> bool,
 ) -> Result<usize> {
-    stream_tokens(model, tokenizer, options, rng, seed, speculate, cache, prompt_cache, base, on_piece, None)
+    stream_tokens(model, tokenizer, options, rng, seed, speculate, cache, prompt_cache, base, on_event, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -316,7 +367,7 @@ pub fn stream_tokens(
     cache: &std::sync::Mutex<Option<ivonar_cuda::CudaSession>>,
     prompt_cache: &std::sync::Mutex<Option<PromptCache>>,
     base: Option<(&std::sync::Mutex<Option<PromptCache>>, usize)>,
-    on_piece: &mut dyn FnMut(&str) -> bool,
+    on_event: &mut dyn FnMut(StreamEvent) -> bool,
     trace: Option<&mut Vec<u32>>,
 ) -> Result<usize> {
     if options.max_new_tokens == 0 {
@@ -356,22 +407,18 @@ pub fn stream_tokens(
             let drafting = speculate && other.host_draft() && options.no_repeat_ngram_size == 0;
             let width = other.config().hidden_dim;
             let cached = prompt_cache.lock().unwrap_or_else(|p| p.into_inner()).take();
-            let reuse = cached.filter(|c| {
-                token_ids.len() >= c.ids.len()
-                    && token_ids[..c.ids.len()] == c.ids[..]
-                    && (!drafting || c.draft.as_ref().is_some_and(|sync| sync.matches(&c.session)))
+            let reuse = cached.and_then(|mut c| match c.answer.take() {
+                Some(answer) if continues(&answer, &token_ids, drafting) => Some(*answer),
+                _ => Some(c).filter(|c| continues(c, &token_ids, drafting)),
             });
-            let (session, last_logits, sync) = match reuse {
+            let mut fresh = 0;
+            let (mut session, mut last_logits, mut sync, start) = match reuse {
                 Some(cache) => {
-                    let PromptCache { ids, mut session, mut logits, draft } = cache;
-                    let mut sync = draft.filter(|_| drafting);
-                    if token_ids.len() > ids.len() {
-                        logits = prefill(other, &mut session, &token_ids[ids.len()..], sync.as_mut(), width)?;
-                    }
-                    (session, logits, sync)
+                    let PromptCache { ids, session, logits, draft, .. } = cache;
+                    (session, logits, draft.filter(|_| drafting), ids.len())
                 }
                 None => {
-                    let mut start: Option<(Session, Option<DraftSync>, usize)> = None;
+                    let mut start: Option<(Session, Vec<f32>, Option<DraftSync>, usize)> = None;
                     if let Some((slot, base_len)) = base.filter(|(_, len)| *len >= 16 && *len < token_ids.len()) {
                         let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
                         let usable = guard.as_ref().is_some_and(|c| {
@@ -381,32 +428,35 @@ pub fn stream_tokens(
                         if !usable {
                             let mut session = other.session()?;
                             let mut sync = drafting.then(DraftSync::default);
-                            let logits = prefill(other, &mut session, &token_ids[..base_len], sync.as_mut(), width)?;
-                            *guard = Some(PromptCache { ids: token_ids[..base_len].to_vec(), session, logits, draft: sync });
+                            let mut logits = Vec::new();
+                            let rest = token_ids.len() - base_len;
+                            if prefill(other, &mut session, &token_ids[..base_len], sync.as_mut(), width, &mut logits, (0, rest), on_event)? < base_len {
+                                return Ok(0);
+                            }
+                            fresh = base_len;
+                            *guard = Some(PromptCache { ids: token_ids[..base_len].to_vec(), session, logits, draft: sync, answer: None });
                         }
                         if let Some(cache) = guard.as_ref() {
                             if let Some(session) = cache.session.try_clone() {
-                                start = Some((session, cache.draft.clone().filter(|_| drafting), base_len));
+                                start = Some((session, cache.logits.clone(), cache.draft.clone().filter(|_| drafting), base_len));
                             }
                         }
                     }
                     match start {
-                        Some((mut session, mut sync, done)) => {
-                            let logits = prefill(other, &mut session, &token_ids[done..], sync.as_mut(), width)?;
-                            (session, logits, sync)
-                        }
-                        None => {
-                            let mut session = other.session()?;
-                            let mut sync = drafting.then(DraftSync::default);
-                            let logits = prefill(other, &mut session, &token_ids, sync.as_mut(), width)?;
-                            (session, logits, sync)
-                        }
+                        Some(start) => start,
+                        None => (other.session()?, Vec::new(), drafting.then(DraftSync::default), 0),
                     }
                 }
             };
+            let read = start + prefill(other, &mut session, &token_ids[start..], sync.as_mut(), width, &mut last_logits, (fresh, 0), on_event)?;
+            if read < token_ids.len() {
+                *prompt_cache.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(PromptCache { ids: token_ids[..read].to_vec(), session, logits: last_logits, draft: sync, answer: None });
+                return Ok(0);
+            }
             if let Some(snapshot) = session.try_clone() {
                 *prompt_cache.lock().unwrap_or_else(|p| p.into_inner()) =
-                    Some(PromptCache { ids: token_ids.clone(), session: snapshot, logits: last_logits.clone(), draft: sync.clone() });
+                    Some(PromptCache { ids: token_ids.clone(), session: snapshot, logits: last_logits.clone(), draft: sync.clone(), answer: None });
             }
             let sampler = Sampler::new(
                 other.config().vocab_size,
@@ -417,13 +467,23 @@ pub fn stream_tokens(
                 rng,
             );
             let lookahead = sync.filter(|sync| sync.matches(&session)).map(|sync| Lookahead { sync, ahead: None, width });
-            Driver::Host(Host { model: other, session, sampler, logits: last_logits, lookahead })
+            Driver::Host(Host { model: other, session, sampler, logits: last_logits, lookahead, fed: Vec::new() })
         }
     };
-    let outcome = drive(&mut driver, tokenizer, options, &token_ids, max_context, endoftext, &stop_ids, &stop_list, on_piece, trace);
-    if let Driver::Device { session, .. } = driver {
-        if outcome.is_ok() {
-            *cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(session);
+    let outcome = drive(&mut driver, tokenizer, options, &token_ids, max_context, endoftext, &stop_ids, &stop_list, on_event, trace);
+    match driver {
+        Driver::Device { session, .. } => {
+            if outcome.is_ok() {
+                *cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(session);
+            }
+        }
+        Driver::Host(host) => {
+            if outcome.is_ok() && !host.fed.is_empty() {
+                let answer = host.settle(&token_ids)?;
+                if let Some(slot) = prompt_cache.lock().unwrap_or_else(|p| p.into_inner()).as_mut().filter(|slot| slot.ids == token_ids) {
+                    slot.answer = Some(Box::new(answer));
+                }
+            }
         }
     }
     outcome
@@ -439,7 +499,7 @@ fn drive(
     endoftext: u32,
     stop_ids: &HashSet<u32>,
     stop_list: &[u32],
-    on_piece: &mut dyn FnMut(&str) -> bool,
+    on_event: &mut dyn FnMut(StreamEvent) -> bool,
     mut trace: Option<&mut Vec<u32>>,
 ) -> Result<usize> {
     let mut blocker = NgramBlocker::new(options.no_repeat_ngram_size);
@@ -474,7 +534,7 @@ fn drive(
         if text.chars().count() > shown_chars && !text.ends_with('\u{FFFD}') {
             let piece: String = text.chars().skip(shown_chars).collect();
             guard.feed(&piece);
-            if !on_piece(&piece) {
+            if !on_event(StreamEvent::Text(&piece)) {
                 return Ok(generated.len());
             }
             prefix_offset = read_offset;
@@ -504,7 +564,7 @@ fn drive(
     let shown = tokenizer.decode(&generated[prefix_offset..read_offset])?;
     let text = tokenizer.decode(&generated[prefix_offset..])?;
     if text.starts_with(&shown) && text.len() > shown.len() {
-        on_piece(&text[shown.len()..]);
+        on_event(StreamEvent::Text(&text[shown.len()..]));
     }
     Ok(generated.len())
 }
@@ -609,13 +669,19 @@ mod tests {
         Model::Cpu(ivonar_cpu::CpuModel::new(Weights { config, token_io, blocks, final_norm, draft: Some(draft) }))
     }
 
+    fn read(model: &Model, session: &mut Session, tokens: &[u32], sync: Option<&mut DraftSync>) -> Vec<f32> {
+        let mut logits = Vec::new();
+        assert_eq!(prefill(model, session, tokens, sync, 64, &mut logits, (0, 0), &mut |_| true).unwrap(), tokens.len());
+        logits
+    }
+
     fn host<'a>(model: &'a Model, prompt: &[u32], drafting: bool) -> Host<'a> {
         let mut session = model.session().unwrap();
         let mut sync = drafting.then(DraftSync::default);
-        let logits = prefill(model, &mut session, prompt, sync.as_mut(), 64).unwrap();
+        let logits = read(model, &mut session, prompt, sync.as_mut());
         let sampler = Sampler::new(64, 1.0, 1, 1.0, &[], Rng::seeded(1));
         let lookahead = sync.filter(|sync| sync.matches(&session)).map(|sync| Lookahead { sync, ahead: None, width: 64 });
-        Host { model, session, sampler, logits, lookahead }
+        Host { model, session, sampler, logits, lookahead, fed: Vec::new() }
     }
 
     fn bits(values: &[f32]) -> Vec<u32> {
@@ -684,15 +750,15 @@ mod tests {
         let mut whole = host(&model, &prompt, true);
         let mut session = model.session().unwrap();
         let mut sync = Some(DraftSync::default());
-        prefill(&model, &mut session, &prompt[..20], sync.as_mut(), 64).unwrap();
-        let cached = PromptCache { ids: prompt[..20].to_vec(), session, logits: Vec::new(), draft: sync };
+        read(&model, &mut session, &prompt[..20], sync.as_mut());
+        let cached = PromptCache { ids: prompt[..20].to_vec(), session, logits: Vec::new(), draft: sync, answer: None };
         let PromptCache { mut session, draft, .. } = cached;
         let mut sync = draft;
         assert!(sync.as_ref().unwrap().matches(&session));
-        let logits = prefill(&model, &mut session, &prompt[20..], sync.as_mut(), 64).unwrap();
+        let logits = read(&model, &mut session, &prompt[20..], sync.as_mut());
         assert_eq!(bits(&logits), bits(&whole.logits));
         let sampler = Sampler::new(64, 1.0, 1, 1.0, &[], Rng::seeded(1));
-        let mut resumed = Host { model: &model, session, sampler, logits, lookahead: sync.map(|sync| Lookahead { sync, ahead: None, width: 64 }) };
+        let mut resumed = Host { model: &model, session, sampler, logits, lookahead: sync.map(|sync| Lookahead { sync, ahead: None, width: 64 }), fed: Vec::new() };
         for token in [4u32, 9, 33, 2, 60, 18] {
             whole.step(token, true).unwrap();
             resumed.step(token, true).unwrap();
@@ -700,6 +766,151 @@ mod tests {
             let a = whole.lookahead.as_ref().unwrap().ahead.as_ref().map(|ahead| (ahead.token, bits(&ahead.logits)));
             let b = resumed.lookahead.as_ref().unwrap().ahead.as_ref().map(|ahead| (ahead.token, bits(&ahead.logits)));
             assert!(a == b);
+        }
+    }
+
+    #[test]
+    fn settled_answer_continues_like_a_fresh_prefill() {
+        let model = model();
+        let prompt: Vec<u32> = (0..37u32).map(|i| (i * 11 + 2) % 64).collect();
+        let answer: Vec<u32> = (0..45u32).map(|i| (i * 5 + 9) % 64).collect();
+        let follow: Vec<u32> = (0..40u32).map(|i| (i * 3 + 1) % 64).collect();
+        for (drafting, cut) in [(true, 45usize), (true, 44), (true, 1), (false, 45)] {
+            let mut live = host(&model, &prompt, drafting);
+            for token in &answer[..cut] {
+                live.step(*token, true).unwrap();
+            }
+            let cache = live.settle(&prompt).unwrap();
+            let mut all = prompt.clone();
+            all.extend_from_slice(&answer[..cut]);
+            assert_eq!(cache.ids, all);
+            all.extend_from_slice(&follow);
+            assert!(continues(&cache, &all, drafting));
+            assert!(!continues(&cache, &all[1..], drafting));
+            assert!(drafting || !continues(&cache, &all, true));
+            let PromptCache { mut session, draft, .. } = cache;
+            let mut sync = draft;
+            let logits = read(&model, &mut session, &follow, sync.as_mut());
+            let mut whole = host(&model, &all, drafting);
+            assert_eq!(bits(&logits), bits(&whole.logits));
+            let sampler = Sampler::new(64, 1.0, 1, 1.0, &[], Rng::seeded(1));
+            let mut resumed = Host { model: &model, session, sampler, logits, lookahead: sync.map(|sync| Lookahead { sync, ahead: None, width: 64 }), fed: Vec::new() };
+            for token in [7u32, 21, 40, 3, 58] {
+                whole.step(token, true).unwrap();
+                resumed.step(token, true).unwrap();
+                assert_eq!(bits(&whole.logits), bits(&resumed.logits));
+            }
+        }
+    }
+
+    fn tokenizer() -> Tokenizer {
+        let vocab: serde_json::Map<String, serde_json::Value> = (0..64u32).map(|id| (format!("w{id}"), id.into())).collect();
+        let payload = serde_json::json!({
+            "backend": "hf_tokenizers_bpe",
+            "next_id": 64,
+            "special_tokens": {"<|endoftext|>": 64},
+            "tokenizer_json": {
+                "version": "1.0",
+                "truncation": null,
+                "padding": null,
+                "added_tokens": [],
+                "normalizer": null,
+                "pre_tokenizer": {"type": "WhitespaceSplit"},
+                "post_processor": null,
+                "decoder": null,
+                "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "w0"},
+            },
+        });
+        let path = std::env::temp_dir().join(format!("ivonar-stream-test-{}.json", std::process::id()));
+        std::fs::write(&path, payload.to_string()).unwrap();
+        let tokenizer = Tokenizer::load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        tokenizer
+    }
+
+    #[test]
+    fn reading_is_reported_at_intervals_for_long_prompts_alone() {
+        let model = model();
+        let prompt: Vec<u32> = (0..(READING_MIN + 40 + 2 * ivonar_cpu::PREFILL_SLICE) as u32).map(|i| (i * 13 + 5) % 64).collect();
+        let mut seen: Vec<(usize, usize)> = Vec::new();
+        let mut note = |event: StreamEvent| {
+            if let StreamEvent::Reading { done, total } = event {
+                seen.push((done, total));
+                if seen.len() == 1 {
+                    std::thread::sleep(READING_PAUSE);
+                }
+            }
+            true
+        };
+        let mut logits = Vec::new();
+        let mut session = model.session().unwrap();
+        assert_eq!(prefill(&model, &mut session, &prompt[..READING_MIN - 1], None, 64, &mut logits, (0, 0), &mut note).unwrap(), READING_MIN - 1);
+        let mut session = model.session().unwrap();
+        assert_eq!(prefill(&model, &mut session, &prompt, None, 64, &mut logits, (0, 0), &mut note).unwrap(), prompt.len());
+        assert_eq!(seen[..2], [(0, prompt.len()), (ivonar_cpu::PREFILL_SLICE, prompt.len())]);
+        assert!(seen.iter().all(|(done, total)| done < total && *total == prompt.len()));
+    }
+
+    #[test]
+    fn a_stopped_read_is_kept_and_the_answer_matches_an_unbroken_read() {
+        let model = model();
+        let tokenizer = tokenizer();
+        let length = READING_MIN + 40 + 2 * ivonar_cpu::PREFILL_SLICE;
+        let prompt: String = (0..length).map(|i| format!("w{} ", (i * 7 + 3) % 64)).collect();
+        let options = StreamOptions {
+            prompt: &prompt,
+            max_new_tokens: 24,
+            temperature: 1.0,
+            top_k: 1,
+            repetition_penalty: 1.0,
+            stop_ids: &[],
+            penalized_text: "",
+            no_repeat_ngram_size: 0,
+            tool_calls: false,
+            answer_prefix: "",
+            forbid_tool_calls: false,
+        };
+        type Slot = std::sync::Mutex<Option<PromptCache>>;
+        let gpu = std::sync::Mutex::new(None);
+        let run = |cache: &Slot, base: Option<(&Slot, usize)>, allowed: Option<usize>| {
+            let mut reports: Vec<(usize, usize)> = Vec::new();
+            let mut answer: Vec<u32> = Vec::new();
+            let mut on_event = |event: StreamEvent| {
+                if let StreamEvent::Reading { done, total } = event {
+                    reports.push((done, total));
+                    if allowed.is_some_and(|allowed| reports.len() <= allowed) {
+                        std::thread::sleep(READING_PAUSE);
+                    }
+                }
+                allowed.is_none_or(|allowed| reports.len() <= allowed)
+            };
+            stream_tokens(&model, &tokenizer, &options, Rng::seeded(1), Some(1), true, &gpu, cache, base, &mut on_event, Some(&mut answer)).unwrap();
+            (reports, answer)
+        };
+        let (reports, expected) = run(&Slot::new(None), None, None);
+        assert_eq!(reports[0], (0, length));
+        assert_eq!(expected.len(), 24);
+        for (base_len, allowed) in [(0usize, 1usize), (40, 1), (40, 0), (0, 0)] {
+            let cache = Slot::new(None);
+            let slot = Slot::new(None);
+            let base = (base_len > 0).then_some((&slot, base_len));
+            let (reports, answer) = run(&cache, base, Some(allowed));
+            assert_eq!(reports.len(), allowed + 1);
+            assert_eq!(reports[0], (0, length));
+            assert!(answer.is_empty());
+            let kept = cache.lock().unwrap().as_ref().map(|kept| (kept.ids.len(), bits(&kept.logits)));
+            let expected_kept = match (base_len, allowed) {
+                (0, allowed) => Some(allowed * ivonar_cpu::PREFILL_SLICE),
+                (_, 0) => None,
+                (base_len, _) => (base_len <= ivonar_cpu::PREFILL_SLICE).then_some(base_len),
+            };
+            assert_eq!(kept.as_ref().map(|kept| kept.0), expected_kept);
+            if let (Some(kept), Some(start)) = (kept.as_ref(), slot.lock().unwrap().as_ref()) {
+                assert_eq!(kept.1, bits(&start.logits));
+            }
+            let (reports, answer) = run(&cache, base, None);
+            assert_eq!(reports[0], (0, length - expected_kept.unwrap_or(0)));
+            assert_eq!(answer, expected);
         }
     }
 }

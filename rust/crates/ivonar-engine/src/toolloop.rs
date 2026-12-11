@@ -1,6 +1,7 @@
 use crate::clock::{fill_date, Moment};
 use crate::engine::{ChatMessage, Engine, GenerationResult, Settings};
 use crate::generate::{TOOL_CLOSE, TOOL_OPEN};
+use crate::stream::StreamEvent;
 use crate::tools::{error_result, final_answer_text, has_open_call, is_failed_result, parse_tool_calls, Json, ToolCall, Toolbox};
 use anyhow::Result;
 use std::collections::HashMap;
@@ -9,9 +10,19 @@ pub const REPEATED_FAILURES: usize = 2;
 pub const EMPTY_ANSWER: &str = "I could not complete the answer with the tools available.";
 
 pub enum RunEvent {
+    Reading { done: usize, total: usize },
     Delta(String),
     ToolCalls { calls: Vec<ToolCall>, text: String, pending: bool },
     ToolResult { call: ToolCall, content: String },
+}
+
+impl From<StreamEvent<'_>> for RunEvent {
+    fn from(event: StreamEvent) -> Self {
+        match event {
+            StreamEvent::Reading { done, total } => RunEvent::Reading { done, total },
+            StreamEvent::Text(delta) => RunEvent::Delta(delta.to_string()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -106,7 +117,7 @@ impl Engine {
         let toolbox = match toolbox {
             Some(toolbox) if toolbox.active() => toolbox,
             _ => {
-                let result = self.stream(messages, settings, &[], "", false, true, &mut |delta| on_event(RunEvent::Delta(delta.to_string())))?;
+                let result = self.stream(messages, settings, &[], "", false, true, &mut |event| on_event(event.into()))?;
                 return Ok(RunResult { result, rounds: 1, ..Default::default() });
             }
         };
@@ -146,9 +157,11 @@ impl Engine {
                 GenerationResult { finish_reason: "stop".into(), ..Default::default() }
             } else {
                 let mut collected: Vec<String> = Vec::new();
-                let part = self.stream(&conversation, &round_settings, &lines, &prefix, !last, last, &mut |delta| {
-                    collected.push(delta.to_string());
-                    let keep = on_event(RunEvent::Delta(delta.to_string()));
+                let part = self.stream(&conversation, &round_settings, &lines, &prefix, !last, last, &mut |event| {
+                    if let StreamEvent::Text(delta) = event {
+                        collected.push(delta.to_string());
+                    }
+                    let keep = on_event(event.into());
                     if !keep {
                         cancelled = true;
                     }

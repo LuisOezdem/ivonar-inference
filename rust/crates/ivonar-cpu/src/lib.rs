@@ -6,7 +6,7 @@ use ivonar_model::config::Config;
 use ivonar_model::reference::{Rope, DT_MAX, DT_MIN, NORM_CLIP, NORM_EPS};
 use ivonar_model::weights::{Block, Mixer, Ternary, Weights, GROUP};
 use pack::{detect, quantize, Activation, Kernel, Packed};
-use pool::{parallel_for, SendPtr};
+use pool::{parallel_for, pool, SendPtr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -36,7 +36,24 @@ pub fn rms_norm(x: &[f32], weight: &[f32], out: &mut [f32]) {
 }
 
 thread_local! {
-    static ATTEND: std::cell::RefCell<[Vec<f32>; 3]> = const { std::cell::RefCell::new([Vec::new(), Vec::new(), Vec::new()]) };
+    static ATTEND: std::cell::RefCell<[Vec<f32>; 2]> = const { std::cell::RefCell::new([Vec::new(), Vec::new()]) };
+}
+
+const BATCH: usize = 192;
+const TILE: usize = 6;
+const SCORE_FLOATS: usize = 1 << 20;
+const SCORE_SPAN: usize = 16;
+#[cfg(target_arch = "x86_64")]
+const SWEEP: usize = 6;
+#[cfg(target_arch = "x86_64")]
+const BLEND_SPAN: usize = 32;
+
+fn aligned(buffer: &mut Vec<f32>, length: usize) -> &mut [f32] {
+    if buffer.len() < length + 15 {
+        buffer.resize(length + 15, 0.0);
+    }
+    let skip = buffer.as_ptr().align_offset(64).min(15);
+    &mut buffer[skip..skip + length]
 }
 
 thread_local! {
@@ -112,6 +129,24 @@ fn scores_scalar(absorbed: &[f32], codes: &[i8], q_rope: &[f32], rope: &[f32], r
         let rope_dot: f32 = q_rope.iter().zip(k).map(|(a, b)| a * b).sum();
         scores[position] = (latent_dot * scales[position] + rope_dot) * scale;
     }
+}
+
+fn spread_scalar<T: Copy + Into<f32>>(rows: &[T], stride: usize, first: usize, out: &mut [f32]) {
+    for (column, lanes) in out.chunks_exact_mut(SCORE_SPAN).enumerate().skip(first) {
+        for (lane, value) in lanes.iter_mut().enumerate() {
+            *value = rows[lane * stride + column].into();
+        }
+    }
+}
+
+fn dots_scalar(columns: &[f32], weights: &[f32], init: f32) -> [f32; SCORE_SPAN] {
+    let mut dots = [init; SCORE_SPAN];
+    for (weight, column) in weights.iter().zip(columns.chunks_exact(SCORE_SPAN)) {
+        for (dot, value) in dots.iter_mut().zip(column) {
+            *dot += weight * value;
+        }
+    }
+    dots
 }
 
 fn blend_scalar(weighted: &mut [f32], codes: &[i8], factors: &[f32]) {
@@ -255,104 +290,87 @@ mod wide {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    pub unsafe fn dots_f32<const G: usize>(rows: *const f32, stride: usize, shared: &[f32], init: f32, out: &mut [[f32; 8]; G]) {
-        let length = shared.len();
-        let whole = length / 8 * 8;
-        let mut acc = [_mm256_set1_ps(init); G];
-        let mut column = 0;
-        while column < whole {
-            for (group, total) in acc.iter_mut().enumerate() {
-                let mut block = [_mm256_setzero_ps(); 8];
-                for (lane, slot) in block.iter_mut().enumerate() {
-                    *slot = _mm256_loadu_ps(rows.add((group * 8 + lane) * stride + column));
-                }
-                transpose(&mut block);
-                for (offset, values) in block.iter().enumerate() {
-                    *total = _mm256_add_ps(*total, _mm256_mul_ps(*values, _mm256_set1_ps(*shared.get_unchecked(column + offset))));
-                }
-            }
-            column += 8;
-        }
-        for (group, total) in acc.iter().enumerate() {
-            _mm256_storeu_ps(out[group].as_mut_ptr(), *total);
-            for lane in 0..8 {
-                let row = rows.add((group * 8 + lane) * stride);
-                for index in whole..length {
-                    out[group][lane] += *row.add(index) * shared[index];
-                }
-            }
-        }
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
     unsafe fn codes(pointer: *const i8) -> __m256 {
         _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(pointer as *const __m128i)))
     }
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    pub unsafe fn dots_i8<const G: usize>(rows: *const i8, stride: usize, shared: &[f32], out: &mut [[f32; 8]; G]) {
-        let length = shared.len();
-        let whole = length / 8 * 8;
-        let mut acc = [_mm256_setzero_ps(); G];
-        let mut column = 0;
-        while column < whole {
-            for (group, total) in acc.iter_mut().enumerate() {
+    unsafe fn turn(block: &mut [__m256; 8], out: *mut f32) {
+        transpose(block);
+        for (offset, values) in block.iter().enumerate() {
+            _mm256_storeu_ps(out.add(offset * super::SCORE_SPAN), *values);
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn spread_i8(rows: *const i8, stride: usize, count: usize, out: *mut f32) -> usize {
+        let whole = count / 8 * 8;
+        for half in 0..super::SCORE_SPAN / 8 {
+            let mut column = 0;
+            while column < whole {
                 let mut block = [_mm256_setzero_ps(); 8];
                 for (lane, slot) in block.iter_mut().enumerate() {
-                    *slot = codes(rows.add((group * 8 + lane) * stride + column));
+                    *slot = codes(rows.add((half * 8 + lane) * stride + column));
                 }
-                transpose(&mut block);
-                for (offset, values) in block.iter().enumerate() {
-                    *total = _mm256_add_ps(*total, _mm256_mul_ps(_mm256_set1_ps(*shared.get_unchecked(column + offset)), *values));
-                }
-            }
-            column += 8;
-        }
-        for (group, total) in acc.iter().enumerate() {
-            _mm256_storeu_ps(out[group].as_mut_ptr(), *total);
-            for lane in 0..8 {
-                let row = rows.add((group * 8 + lane) * stride);
-                for index in whole..length {
-                    out[group][lane] += shared[index] * *row.add(index) as f32;
-                }
+                turn(&mut block, out.add(column * super::SCORE_SPAN + half * 8));
+                column += 8;
             }
         }
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn score_block<const G: usize>(absorbed: &[f32], codes: *const i8, q_rope: &[f32], rope: *const f32, rope_stride: usize, scales: &[f32], scale: f32, init: f32, position: usize, scores: &mut [f32]) {
-        let latent = absorbed.len();
-        let mut latent_dots = [[0.0f32; 8]; G];
-        let mut rope_dots = [[0.0f32; 8]; G];
-        dots_i8::<G>(codes.add(position * latent), latent, absorbed, &mut latent_dots);
-        dots_f32::<G>(rope.add(position * rope_stride), rope_stride, q_rope, init, &mut rope_dots);
-        for group in 0..G {
-            for lane in 0..8 {
-                let index = position + group * 8 + lane;
-                scores[index] = (latent_dots[group][lane] * scales[index] + rope_dots[group][lane]) * scale;
-            }
-        }
+        whole
     }
 
     #[target_feature(enable = "avx2")]
+    pub unsafe fn spread_f32(rows: *const f32, stride: usize, count: usize, out: *mut f32) -> usize {
+        let whole = count / 8 * 8;
+        for half in 0..super::SCORE_SPAN / 8 {
+            let mut column = 0;
+            while column < whole {
+                let mut block = [_mm256_setzero_ps(); 8];
+                for (lane, slot) in block.iter_mut().enumerate() {
+                    *slot = _mm256_loadu_ps(rows.add((half * 8 + lane) * stride + column));
+                }
+                turn(&mut block, out.add(column * super::SCORE_SPAN + half * 8));
+                column += 8;
+            }
+        }
+        whole
+    }
+
+    const SPAN: usize = super::SCORE_SPAN;
+    const HALVES: usize = SPAN / 8;
+
+    #[target_feature(enable = "avx2")]
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn scores(absorbed: &[f32], codes: *const i8, q_rope: &[f32], rope: *const f32, rope_stride: usize, scales: &[f32], scale: f32, init: f32, scores: &mut [f32]) {
-        let length = scores.len();
-        let mut position = 0;
-        while position + 16 <= length {
-            score_block::<2>(absorbed, codes, q_rope, rope, rope_stride, scales, scale, init, position, scores);
-            position += 16;
+    pub unsafe fn score<const N: usize>(columns: *const f32, absorbed: [*const f32; N], latent: usize, keys: [*const f32; N], q_rope: [*const f32; N], rope_dim: usize, scales: *const f32, scale: f32, init: f32, out: [*mut f32; N]) {
+        let mut latent_dots = [[_mm256_setzero_ps(); HALVES]; N];
+        for column in 0..latent {
+            let mut lanes = [_mm256_setzero_ps(); HALVES];
+            for (half, lane) in lanes.iter_mut().enumerate() {
+                *lane = _mm256_loadu_ps(columns.add(column * SPAN + half * 8));
+            }
+            for (dots, weights) in latent_dots.iter_mut().zip(&absorbed) {
+                let weight = _mm256_set1_ps(*weights.add(column));
+                for (dot, lane) in dots.iter_mut().zip(&lanes) {
+                    *dot = _mm256_add_ps(*dot, _mm256_mul_ps(weight, *lane));
+                }
+            }
         }
-        while position + 8 <= length {
-            score_block::<1>(absorbed, codes, q_rope, rope, rope_stride, scales, scale, init, position, scores);
-            position += 8;
+        let mut rope_dots = [[_mm256_set1_ps(init); HALVES]; N];
+        for column in 0..rope_dim {
+            for ((dots, weights), key) in rope_dots.iter_mut().zip(&q_rope).zip(&keys) {
+                let weight = _mm256_set1_ps(*weights.add(column));
+                for (half, dot) in dots.iter_mut().enumerate() {
+                    *dot = _mm256_add_ps(*dot, _mm256_mul_ps(_mm256_loadu_ps(key.add(column * SPAN + half * 8)), weight));
+                }
+            }
         }
-        if position < length {
-            score_block::<1>(absorbed, codes, q_rope, rope, rope_stride, scales, scale, init, length - 8, scores);
+        let factor = _mm256_set1_ps(scale);
+        for ((latent_dot, rope_dot), target) in latent_dots.iter().zip(&rope_dots).zip(&out) {
+            for half in 0..HALVES {
+                let scaled = _mm256_mul_ps(latent_dot[half], _mm256_loadu_ps(scales.add(half * 8)));
+                _mm256_storeu_ps(target.add(half * 8), _mm256_mul_ps(_mm256_add_ps(scaled, rope_dot[half]), factor));
+            }
         }
     }
 
@@ -381,50 +399,78 @@ mod wide {
         whole
     }
 
+    #[inline]
     #[target_feature(enable = "avx2")]
-    pub unsafe fn blend(weighted: &mut [f32], codes_start: *const i8, factors: &[f32]) {
-        let latent = weighted.len();
-        let whole = latent / 8 * 8;
-        let count = factors.len();
-        let target = weighted.as_mut_ptr();
-        let mut position = 0;
-        while position + 4 <= count {
-            let rows = codes_start.add(position * latent);
-            let scale = [
-                _mm256_set1_ps(factors[position]),
-                _mm256_set1_ps(factors[position + 1]),
-                _mm256_set1_ps(factors[position + 2]),
-                _mm256_set1_ps(factors[position + 3]),
-            ];
-            let mut column = 0;
-            while column < whole {
-                let mut value = _mm256_loadu_ps(target.add(column));
-                for (k, factor) in scale.iter().enumerate() {
-                    value = _mm256_add_ps(value, _mm256_mul_ps(*factor, codes(rows.add(k * latent + column))));
-                }
-                _mm256_storeu_ps(target.add(column), value);
-                column += 8;
-            }
-            for column in whole..latent {
-                for k in 0..4 {
-                    *target.add(column) += factors[position + k] * *rows.add(k * latent + column) as f32;
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn grid<const S: usize, const V: usize>(sums: *mut f32, width: usize, first: usize, whole: usize, rows: *const i8, factors: *const f32, stride: usize, count: usize) -> usize {
+        let mut column = first;
+        while column + 8 * V <= whole {
+            let mut acc = [[_mm256_setzero_ps(); V]; S];
+            for (s, row) in acc.iter_mut().enumerate() {
+                for (v, sum) in row.iter_mut().enumerate() {
+                    *sum = _mm256_loadu_ps(sums.add(s * width + column + 8 * v));
                 }
             }
-            position += 4;
+            for position in 0..count {
+                let mut lanes = [_mm256_setzero_ps(); V];
+                for (v, lane) in lanes.iter_mut().enumerate() {
+                    *lane = codes(rows.add(position * width + column + 8 * v));
+                }
+                for (s, row) in acc.iter_mut().enumerate() {
+                    let factor = _mm256_set1_ps(*factors.add(s * stride + position));
+                    for (sum, lane) in row.iter_mut().zip(&lanes) {
+                        *sum = _mm256_add_ps(*sum, _mm256_mul_ps(factor, *lane));
+                    }
+                }
+            }
+            for (s, row) in acc.iter().enumerate() {
+                for (v, sum) in row.iter().enumerate() {
+                    _mm256_storeu_ps(sums.add(s * width + column + 8 * v), *sum);
+                }
+            }
+            column += 8 * V;
         }
+        column
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn strip<const S: usize, const V: usize>(sums: *mut f32, width: usize, rows: *const i8, factors: *const f32, stride: usize, count: usize) {
+        let whole = width / 8 * 8;
+        let column = grid::<S, V>(sums, width, 0, whole, rows, factors, stride, count);
+        grid::<S, 1>(sums, width, column, whole, rows, factors, stride, count);
+        for s in 0..S {
+            for column in whole..width {
+                for position in 0..count {
+                    *sums.add(s * width + column) += *factors.add(s * stride + position) * *rows.add(position * width + column) as f32;
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn blend(sums: &mut [f32], width: usize, codes_start: *const i8, factors: *const f32, stride: usize, count: usize) {
+        let slots = sums.len() / width;
+        let mut position = 0;
         while position < count {
-            let row = codes_start.add(position * latent);
-            let factor = _mm256_set1_ps(factors[position]);
-            let mut column = 0;
-            while column < whole {
-                let value = _mm256_add_ps(_mm256_loadu_ps(target.add(column)), _mm256_mul_ps(factor, codes(row.add(column))));
-                _mm256_storeu_ps(target.add(column), value);
-                column += 8;
+            let span = super::BLEND_SPAN.min(count - position);
+            let rows = codes_start.add(position * width);
+            let mut slot = 0;
+            while slot < slots {
+                let group = (slots - slot).min(6);
+                let target = sums.as_mut_ptr().add(slot * width);
+                let weights = factors.add(slot * stride + position);
+                match group {
+                    6 => strip::<6, 2>(target, width, rows, weights, stride, span),
+                    5 => strip::<5, 2>(target, width, rows, weights, stride, span),
+                    4 => strip::<4, 2>(target, width, rows, weights, stride, span),
+                    3 => strip::<3, 3>(target, width, rows, weights, stride, span),
+                    2 => strip::<2, 4>(target, width, rows, weights, stride, span),
+                    _ => strip::<1, 6>(target, width, rows, weights, stride, span),
+                }
+                slot += group;
             }
-            for column in whole..latent {
-                *target.add(column) += factors[position] * *row.add(column) as f32;
-            }
-            position += 1;
+            position += span;
         }
     }
 
@@ -587,6 +633,141 @@ enum Head {
 }
 
 pub const PREFILL_SLICE: usize = 32;
+
+struct Lookup<'a> {
+    cache: &'a LatentCache,
+    queries: &'a [f32],
+    start: usize,
+    hidden: usize,
+    heads: usize,
+    head_dim: usize,
+    nope: usize,
+    latent: usize,
+    rope_dim: usize,
+    rope_stride: usize,
+    group: usize,
+    scale: f32,
+    init: f32,
+    wide: bool,
+}
+
+impl Lookup<'_> {
+    fn query(&self, slot: usize) -> &[f32] {
+        let offset = slot / self.heads * self.hidden + slot % self.heads * self.head_dim;
+        &self.queries[offset..offset + self.head_dim]
+    }
+
+    fn key(&self, slot: usize) -> usize {
+        slot % self.heads / self.group
+    }
+
+    fn length(&self, slot: usize) -> usize {
+        self.start + slot / self.heads + 1
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sweep<const N: usize>(&self, slot: usize, base: usize, low: usize, origin: usize, absorbed: &[f32], columns: &[f32], scores: &SendPtr<f32>, stride: usize) {
+        let latent = self.latent;
+        let weights = std::array::from_fn(|n| absorbed.as_ptr().add((slot + n) * latent));
+        let keys = std::array::from_fn(|n| columns.as_ptr().add((latent + (self.key(slot + n) - low) * self.rope_dim) * SCORE_SPAN));
+        let turned = std::array::from_fn(|n| self.query(slot + n).as_ptr().add(self.nope));
+        let out = std::array::from_fn(|n| scores.0.add((slot + n - base) * stride + origin));
+        wide::score::<N>(columns.as_ptr(), weights, latent, keys, turned, self.rope_dim, self.cache.scales.as_ptr().add(origin), self.scale, self.init, out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score(&self, slots: std::ops::Range<usize>, base: usize, first: usize, last: usize, absorbed: &[f32], columns: &mut [f32], scores: &SendPtr<f32>, stride: usize) {
+        let latent = self.latent;
+        let rope_dim = self.rope_dim;
+        let cache = self.cache;
+        if last < SCORE_SPAN {
+            for slot in slots {
+                let row = unsafe { scores.slice((slot - base) * stride, last) };
+                scores_scalar(&absorbed[slot * latent..(slot + 1) * latent], &cache.codes, &self.query(slot)[self.nope..], &cache.rope[self.key(slot) * rope_dim..], self.rope_stride, &cache.scales, self.scale, first, row);
+            }
+            return;
+        }
+        let (low, high) = if slots.start / self.heads == (slots.end - 1) / self.heads { (self.key(slots.start), self.key(slots.end - 1)) } else { (0, self.key(self.heads - 1)) };
+        let mut position = first;
+        while position < last {
+            let origin = position.min(last - SCORE_SPAN);
+            let rows = &cache.codes[origin * latent..(origin + SCORE_SPAN) * latent];
+            let mut spread = 0;
+            #[cfg(target_arch = "x86_64")]
+            if self.wide {
+                spread = unsafe { wide::spread_i8(rows.as_ptr(), latent, latent, columns.as_mut_ptr()) };
+            }
+            spread_scalar(rows, latent, spread, &mut columns[..latent * SCORE_SPAN]);
+            for key in low..=high {
+                let rows = &cache.rope[origin * self.rope_stride + key * rope_dim..];
+                let offset = (latent + (key - low) * rope_dim) * SCORE_SPAN;
+                let target = &mut columns[offset..offset + rope_dim * SCORE_SPAN];
+                let mut spread = 0;
+                #[cfg(target_arch = "x86_64")]
+                if self.wide {
+                    spread = unsafe { wide::spread_f32(rows.as_ptr(), self.rope_stride, rope_dim, target.as_mut_ptr()) };
+                }
+                spread_scalar(rows, self.rope_stride, spread, target);
+            }
+            let mut slot = slots.start;
+            #[cfg(target_arch = "x86_64")]
+            if self.wide {
+                while slot < slots.end {
+                    let left = slots.end - slot;
+                    unsafe {
+                        if left >= SWEEP {
+                            self.sweep::<SWEEP>(slot, base, low, origin, absorbed, columns, scores, stride);
+                            slot += SWEEP;
+                        } else if left >= 4 {
+                            self.sweep::<4>(slot, base, low, origin, absorbed, columns, scores, stride);
+                            slot += 4;
+                        } else if left >= 2 {
+                            self.sweep::<2>(slot, base, low, origin, absorbed, columns, scores, stride);
+                            slot += 2;
+                        } else {
+                            self.sweep::<1>(slot, base, low, origin, absorbed, columns, scores, stride);
+                            slot += 1;
+                        }
+                    }
+                }
+            }
+            for slot in slot..slots.end {
+                let dots = dots_scalar(&columns[..latent * SCORE_SPAN], &absorbed[slot * latent..(slot + 1) * latent], 0.0);
+                let offset = (latent + (self.key(slot) - low) * rope_dim) * SCORE_SPAN;
+                let turned = dots_scalar(&columns[offset..offset + rope_dim * SCORE_SPAN], &self.query(slot)[self.nope..], self.init);
+                let row = unsafe { scores.slice((slot - base) * stride + origin, SCORE_SPAN) };
+                for (lane, score) in row.iter_mut().enumerate() {
+                    *score = (dots[lane] * cache.scales[origin + lane] + turned[lane]) * self.scale;
+                }
+            }
+            position = origin + SCORE_SPAN;
+        }
+    }
+
+    fn blend(&self, slots: std::ops::Range<usize>, base: usize, scores: &SendPtr<f32>, stride: usize, sums: &mut [f32]) {
+        let latent = self.latent;
+        let earliest = slots.start / self.heads;
+        for token in earliest..(slots.end - 1) / self.heads + 1 {
+            let run = if token == earliest { slots.clone() } else { token * self.heads..slots.end.min((token + 1) * self.heads) };
+            let first = if token == earliest { 0 } else { self.start + earliest + 1 };
+            let count = self.start + token + 1 - first;
+            let target = &mut sums[(run.start - slots.start) * latent..(run.end - slots.start) * latent];
+            let codes = &self.cache.codes[first * latent..(first + count) * latent];
+            let mut blended = false;
+            #[cfg(target_arch = "x86_64")]
+            if self.wide {
+                unsafe { wide::blend(target, latent, codes.as_ptr(), scores.0.add((run.start - base) * stride + first), stride, count) };
+                blended = true;
+            }
+            if !blended {
+                for (slot, weighted) in run.clone().zip(target.chunks_exact_mut(latent)) {
+                    blend_scalar(weighted, codes, unsafe { scores.slice((slot - base) * stride + first, count) });
+                }
+            }
+        }
+    }
+}
 
 pub struct Forward {
     pub hidden: Vec<f32>,
@@ -851,11 +1032,9 @@ impl CpuModel {
         let rope_dim = config.rope_dim();
         let latent_dim = config.latent_dim;
         let rope_keys = config.rope_keys;
-        let group = heads / rope_keys;
         let latent_groups = latent_dim.div_ceil(GROUP);
         let proj = self.linear(&mixer.proj, h, tokens);
         let stride = mixer.proj.out_features;
-        let rope_stride = rope_keys * rope_dim;
         let mut queries = lease(tokens * hidden);
         let mut table: Vec<(f32, f32)> = Vec::with_capacity(self.rope.inv_freq.len());
         for t in 0..tokens {
@@ -880,85 +1059,123 @@ impl CpuModel {
                 spin(&mut q[head * head_dim + nope..(head + 1) * head_dim], &table);
             }
         }
-        let scale = 1.0 / (head_dim as f32).sqrt();
         let timer = Instant::now();
         let mut mixed = lease_zeroed(tokens * hidden);
-        let cache_ref = &*cache;
-        let mixed_ptr = SendPtr::new(&mut mixed);
-        let wide = self.wide;
-        let init = empty_sum();
-        parallel_for(tokens * heads, |slot| {
-            let out = unsafe { mixed_ptr.slice(slot * head_dim, head_dim) };
-            let t = slot / heads;
-            let head = slot % heads;
-            let q = &queries[t * hidden + head * head_dim..t * hidden + (head + 1) * head_dim];
-            let q_rope = &q[nope..];
-            let key = head / group;
-            let length = start + t + 1;
-            let codes = &cache_ref.codes[..length * latent_dim];
-            let rope = &cache_ref.rope[key * rope_dim..];
-            let scales = &cache_ref.scales[..length];
-            let bias = &mixer.v_bias[head * head_dim..(head + 1) * head_dim];
-            ATTEND.with(|cell| {
-                let mut scratch = cell.borrow_mut();
-                let [absorbed, scores, weighted] = &mut *scratch;
-                absorbed.clear();
-                absorbed.resize(latent_dim, 0.0);
-                for r in 0..nope {
-                    let row = mixer.k_up.row(head * nope + r);
-                    let row_scales = mixer.k_up.row_scales(head * nope + r);
-                    let mut absorbed_columns = 0;
-                    #[cfg(target_arch = "x86_64")]
-                    if wide {
-                        absorbed_columns = unsafe { wide::axpy(absorbed, row, row_scales, q[r]) };
-                    }
-                    axpy_scalar(absorbed, row, row_scales, q[r], absorbed_columns);
-                }
-                scores.clear();
-                scores.resize(length, 0.0);
-                let mut scored = 0;
-                #[cfg(target_arch = "x86_64")]
-                if wide && length >= 8 {
-                    unsafe { wide::scores(absorbed, codes.as_ptr(), q_rope, rope.as_ptr(), rope_stride, scales, scale, init, scores) };
-                    scored = length;
-                }
-                scores_scalar(absorbed, codes, q_rope, rope, rope_stride, scales, scale, scored, scores);
-                let mut peak = f32::NEG_INFINITY;
-                for score in scores.iter() {
-                    peak = peak.max(*score);
-                }
-                let mut total = 0.0f32;
-                for score in scores.iter_mut() {
-                    *score = (*score - peak).exp();
-                    total += *score;
-                }
-                for (score, scale) in scores.iter_mut().zip(scales) {
-                    *score = *score / total * scale;
-                }
-                weighted.clear();
-                weighted.resize(latent_dim, 0.0);
-                let mut projected = 0;
-                let mut blended = false;
-                #[cfg(target_arch = "x86_64")]
-                if wide {
-                    unsafe {
-                        wide::blend(weighted, codes.as_ptr(), scores);
-                        projected = wide::project(mixer.v_up.codes(head).as_ptr(), mixer.v_up.column_bytes, mixer.v_up.scales(head).as_ptr(), head_dim, weighted, init, bias, out);
-                    }
-                    blended = true;
-                }
-                if !blended {
-                    blend_scalar(weighted, codes, scores);
-                }
-                project_scalar(&mixer.v_up, head, weighted, bias, projected, out);
-            });
-        });
+        self.attend(mixer, cache, &queries, tokens, start, &mut mixed);
         add(&ATTENTION_NS, timer);
         let out = self.linear(&mixer.out_proj, &mixed, tokens);
         recycle(proj);
         recycle(queries);
         recycle(mixed);
         out
+    }
+
+    fn attend(&self, mixer: &CpuMla, cache: &LatentCache, queries: &[f32], tokens: usize, start: usize, mixed: &mut [f32]) {
+        let config = &self.config;
+        let heads = config.num_heads;
+        let head_dim = config.head_dim();
+        let nope = config.nope_dim();
+        let latent = config.latent_dim;
+        let rope_stride = config.rope_keys * config.rope_dim();
+        let wide = self.wide;
+        let init = empty_sum();
+        let lookup = Lookup {
+            cache,
+            queries,
+            start,
+            hidden: config.hidden_dim,
+            heads,
+            head_dim,
+            nope,
+            latent,
+            rope_dim: config.rope_dim(),
+            rope_stride,
+            group: heads / config.rope_keys,
+            scale: 1.0 / (head_dim as f32).sqrt(),
+            init,
+            wide,
+        };
+        let total = tokens * heads;
+        let mut absorbed = lease_zeroed(total * latent);
+        let absorbed_ptr = SendPtr::new(&mut absorbed);
+        parallel_for(total, |slot| {
+            let head = slot % heads;
+            let q = lookup.query(slot);
+            let target = unsafe { absorbed_ptr.slice(slot * latent, latent) };
+            for r in 0..nope {
+                let row = mixer.k_up.row(head * nope + r);
+                let row_scales = mixer.k_up.row_scales(head * nope + r);
+                let mut absorbed_columns = 0;
+                #[cfg(target_arch = "x86_64")]
+                if wide {
+                    absorbed_columns = unsafe { wide::axpy(target, row, row_scales, q[r]) };
+                }
+                axpy_scalar(target, row, row_scales, q[r], absorbed_columns);
+            }
+        });
+        let stride = (start + tokens).next_multiple_of(SCORE_SPAN);
+        let batch = (SCORE_FLOATS / stride).clamp(1, BATCH).min(total);
+        let mut score_buffer = lease(batch * stride + 15);
+        let scores = SendPtr::new(aligned(&mut score_buffer, batch * stride));
+        let mixed_ptr = SendPtr::new(mixed);
+        let tile = (batch / (2 * pool().threads())).clamp(2, TILE);
+        let mut base = 0;
+        while base < total {
+            let end = (base + batch).min(total);
+            let longest = lookup.length(end - 1);
+            let blocks = if longest < SCORE_SPAN { 0 } else { longest / SCORE_SPAN };
+            parallel_for(blocks, |block| {
+                let first = block * SCORE_SPAN;
+                let last = if block + 1 == blocks { longest } else { first + SCORE_SPAN };
+                ATTEND.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    let columns = aligned(&mut scratch[0], (latent + rope_stride) * SCORE_SPAN);
+                    lookup.score(base..end, base, first, last, &absorbed, columns, &scores, stride);
+                });
+            });
+            parallel_for((end - base).div_ceil(tile), |item| {
+                let slots = base + item * tile..end.min(base + (item + 1) * tile);
+                for slot in slots.clone() {
+                    let length = lookup.length(slot);
+                    if blocks == 0 {
+                        lookup.score(slot..slot + 1, base, 0, length, &absorbed, &mut [], &scores, stride);
+                    }
+                    let row = unsafe { scores.slice((slot - base) * stride, length) };
+                    let mut peak = f32::NEG_INFINITY;
+                    for score in row.iter() {
+                        peak = peak.max(*score);
+                    }
+                    let mut total = 0.0f32;
+                    for score in row.iter_mut() {
+                        *score = (*score - peak).exp();
+                        total += *score;
+                    }
+                    for (score, scale) in row.iter_mut().zip(&cache.scales) {
+                        *score = *score / total * scale;
+                    }
+                }
+                ATTEND.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    let sums = aligned(&mut scratch[1], slots.len() * latent);
+                    sums.fill(0.0);
+                    lookup.blend(slots.clone(), base, &scores, stride, sums);
+                    for (slot, shared) in slots.clone().zip(sums.chunks_exact(latent)) {
+                        let head = slot % heads;
+                        let out = unsafe { mixed_ptr.slice(slot * head_dim, head_dim) };
+                        let bias = &mixer.v_bias[head * head_dim..(head + 1) * head_dim];
+                        let mut projected = 0;
+                        #[cfg(target_arch = "x86_64")]
+                        if wide {
+                            projected = unsafe { wide::project(mixer.v_up.codes(head).as_ptr(), mixer.v_up.column_bytes, mixer.v_up.scales(head).as_ptr(), head_dim, shared, init, bias, out) };
+                        }
+                        project_scalar(&mixer.v_up, head, shared, bias, projected, out);
+                    }
+                });
+            });
+            base = end;
+        }
+        recycle(absorbed);
+        recycle(score_buffer);
     }
 
     fn ffn(&self, block: &CpuBlock, x: &[f32], tokens: usize) -> Vec<f32> {
@@ -1397,6 +1614,97 @@ mod tests {
                 let row = layer.dequantized_row(head * 8 + d);
                 let expected = row.iter().zip(&shared).map(|(a, b)| a * b).sum::<f32>() + bias[head * 8 + d];
                 assert_eq!(out[d].to_bits(), expected.to_bits());
+            }
+        }
+    }
+
+    fn slot_reference(model: &CpuModel, mixer: &CpuMla, cache: &LatentCache, queries: &[f32], tokens: usize, start: usize) -> Vec<f32> {
+        let config = &model.config;
+        let hidden = config.hidden_dim;
+        let heads = config.num_heads;
+        let head_dim = config.head_dim();
+        let nope = config.nope_dim();
+        let rope_dim = config.rope_dim();
+        let latent = config.latent_dim;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let mut mixed = vec![0.0f32; tokens * hidden];
+        for slot in 0..tokens * heads {
+            let t = slot / heads;
+            let head = slot % heads;
+            let q = &queries[t * hidden + head * head_dim..t * hidden + (head + 1) * head_dim];
+            let length = start + t + 1;
+            let mut absorbed = vec![0.0f32; latent];
+            for r in 0..nope {
+                axpy_scalar(&mut absorbed, mixer.k_up.row(head * nope + r), mixer.k_up.row_scales(head * nope + r), q[r], 0);
+            }
+            let rope = &cache.rope[head / (heads / config.rope_keys) * rope_dim..];
+            let mut scores = vec![0.0f32; length];
+            scores_scalar(&absorbed, &cache.codes, &q[nope..], rope, config.rope_keys * rope_dim, &cache.scales, scale, 0, &mut scores);
+            let mut peak = f32::NEG_INFINITY;
+            for score in scores.iter() {
+                peak = peak.max(*score);
+            }
+            let mut total = 0.0f32;
+            for score in scores.iter_mut() {
+                *score = (*score - peak).exp();
+                total += *score;
+            }
+            let mut weighted = vec![0.0f32; latent];
+            for (position, score) in scores.iter().enumerate() {
+                let factor = score / total * cache.scales[position];
+                for (w, c) in weighted.iter_mut().zip(&cache.codes[position * latent..(position + 1) * latent]) {
+                    *w += factor * *c as f32;
+                }
+            }
+            project_scalar(&mixer.v_up, head, &weighted, &mixer.v_bias[head * head_dim..(head + 1) * head_dim], 0, &mut mixed[slot * head_dim..(slot + 1) * head_dim]);
+        }
+        mixed
+    }
+
+    fn filled_cache(random: &mut Random, config: &Config, positions: usize) -> LatentCache {
+        LatentCache {
+            codes: (0..positions * config.latent_dim).map(|_| (random.next() % 255) as i32 as i8).map(|code| code.max(-127)).collect(),
+            scales: random.floats(positions, 0.002, 0.02),
+            rope: random.floats(positions * config.rope_keys * config.rope_dim(), -1.0, 1.0),
+        }
+    }
+
+    fn attend_matches_reference(model: &mut CpuModel, start: usize, tokens: usize, random: &mut Random) {
+        let detected = model.wide;
+        let cache = filled_cache(random, &model.config, start + tokens);
+        let queries = random.floats(tokens * model.config.hidden_dim, -1.0, 1.0);
+        for wide in [detected, false] {
+            model.wide = wide;
+            for block in &model.blocks {
+                if let CpuMixer::Mla(mixer) = &block.mixer {
+                    let mut mixed = vec![0.0f32; queries.len()];
+                    model.attend(mixer, &cache, &queries, tokens, start, &mut mixed);
+                    let expected = slot_reference(model, mixer, &cache, &queries, tokens, start);
+                    assert!(bits(&mixed) == bits(&expected), "start {start}, tokens {tokens}, wide {wide}");
+                }
+            }
+        }
+        model.wide = detected;
+    }
+
+    #[test]
+    fn tiled_attention_matches_slots_bitwise_at_short_contexts() {
+        let mut random = Random(41);
+        for mut model in shapes().into_iter().chain([model(14, 48, 6, 23, 6)]) {
+            for start in [0, 1, 2, 5, 6, 7, 8, 9, 14, 15, 16, 17, 23, 24, 31, 32, 33, 47, 48, 49, 63, 64, 65, 100] {
+                for tokens in [1, 2, 3, PREFILL_SLICE - 1, PREFILL_SLICE, PREFILL_SLICE + 9] {
+                    attend_matches_reference(&mut model, start, tokens, &mut random);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tiled_attention_matches_slots_bitwise_at_long_contexts() {
+        let mut random = Random(43);
+        for mut model in shapes().into_iter().chain([model(14, 48, 6, 23, 6)]) {
+            for (start, tokens) in [(2500, 1), (3001, 2), (4096, PREFILL_SLICE), (5003, PREFILL_SLICE + 3), (9000, PREFILL_SLICE + 3)] {
+                attend_matches_reference(&mut model, start, tokens, &mut random);
             }
         }
     }

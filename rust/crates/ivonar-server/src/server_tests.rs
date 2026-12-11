@@ -282,6 +282,20 @@ async fn regenerate_replaces_the_last_answer() {
 }
 
 #[tokio::test]
+async fn regenerate_samples_when_the_chat_is_greedy() {
+    let env = Isolated::new();
+    let (router, fake) = chats_app(&env);
+    post(&router, "/api/settings", json!({"top_k": 1})).await;
+    let chat_id = call(&router, "POST", "/api/chats", None).await.json()["id"].as_str().unwrap().to_string();
+    post(&router, &format!("/api/chats/{chat_id}/messages"), json!({"content": "Where is Paris?"})).await;
+    assert_eq!(fake.last().settings.top_k, 1);
+    post(&router, &format!("/api/chats/{chat_id}/regenerate"), json!({})).await;
+    assert_eq!(fake.last().settings.top_k, 8);
+    post(&router, &format!("/api/chats/{chat_id}/regenerate"), json!({"top_k": 5})).await;
+    assert_eq!(fake.last().settings.top_k, 5);
+}
+
+#[tokio::test]
 async fn regenerate_checks_before_it_drops_anything() {
     let env = Isolated::new();
     let (router, _) = chats_app(&env);
@@ -407,7 +421,7 @@ async fn settings_change_the_system_message_and_defaults() {
 async fn a_request_may_switch_the_model() {
     let env = Isolated::new();
     let fixture = engines_registry(&env, vec![("nano", 64), ("mini", 56)], "nano");
-    let router = registry_app(&env, &fixture.registry, None, None);
+    let router = registry_app(&env, &fixture.registry, Some("Be brief.".into()), None);
     let body = post(&router, "/v1/chat/completions", json!({"model": "mini", "messages": [{"role": "user", "content": "hi"}]})).await.json();
     assert_eq!(body["model"], "mini");
     assert_eq!(fixture.registry.current().as_deref(), Some("mini"));
@@ -419,7 +433,7 @@ async fn a_request_may_switch_the_model() {
 async fn the_stream_reports_context_use_and_drops_old_turns() {
     let env = Isolated::new();
     let fixture = engines_registry(&env, vec![("nano", 64), ("mini", 56)], "nano");
-    let router = registry_app(&env, &fixture.registry, None, None);
+    let router = registry_app(&env, &fixture.registry, Some("Be brief.".into()), None);
     let chat = post(&router, "/api/chats", json!({})).await.json()["id"].as_str().unwrap().to_string();
     let send = |content: &str| {
         let router = router.clone();
@@ -881,4 +895,73 @@ async fn a_closed_stream_still_keeps_the_partial_answer() {
         assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[tokio::test]
+async fn reading_a_prompt_is_reported_to_the_chat_page_alone() {
+    let env = Isolated::new();
+    let fake = scripted(&["Paris."]);
+    fake.set_pace(Some((4, Duration::ZERO)));
+    let router = app_with(fake.clone(), Some("Be brief."), Some(env.path("chats")), Some(tooling::config(true, true, 5)));
+    let chat_id = post(&router, "/api/chats", json!({})).await.json()["id"].as_str().unwrap().to_string();
+    let reply = post(&router, &format!("/api/chats/{chat_id}/messages"), json!({"content": "Where is Paris?"})).await;
+    let events = reply.events();
+    let total = events.last().unwrap()["prompt_tokens"].as_u64().unwrap();
+    let read = events.iter().take_while(|e| e.get("reading").is_some()).count();
+    assert_eq!(read as u64, total.div_ceil(4));
+    for (index, event) in events[..read].iter().enumerate() {
+        assert_eq!(event["reading"], json!({"done": index * 4, "total": total}));
+    }
+    assert!(events[read..].iter().all(|e| e.get("reading").is_none()));
+    assert_eq!(events[read]["delta"], "Paris");
+    assert_eq!(events.last().unwrap()["done"], true);
+    assert!(reply.text().starts_with(&format!("data: {{\"reading\": {{\"done\": 0, \"total\": {total}}}}}\n\n")));
+    assert_eq!(fake.unread(), [0]);
+    assert_eq!(get(&router, &format!("/api/chats/{chat_id}")).await.json()["messages"][1]["content"], "Paris.");
+
+    fake.set_answers(&["Rome.", "Oslo."]);
+    for (extra, answer) in [(json!({}), "Rome."), (json!({"builtin_tools": ["calculator"]}), "Oslo.")] {
+        let mut body = json!({"messages": [{"role": "user", "content": "Where?"}], "stream": true});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let chunks = post(&router, "/v1/chat/completions", body).await.events();
+        assert!(chunks.iter().all(|c| c.get("choices").is_some() && c.get("reading").is_none()));
+        let text: String = chunks.iter().map(|c| c["choices"][0]["delta"]["content"].as_str().unwrap_or("").to_string()).collect();
+        assert_eq!(text, answer);
+    }
+}
+
+#[tokio::test]
+async fn a_closed_stream_stops_the_reading_and_stores_no_answer() {
+    let env = Isolated::new();
+    let fake = Arc::new(FakeEngine::new("ivonar-mini", 4096, Settings { max_tokens: 32, ..Settings::default() }, Script::Words));
+    fake.set_pace(Some((1, Duration::from_millis(10))));
+    let router = app_with(fake.clone(), None, Some(env.path("chats")), None);
+    let chat_id = post(&router, "/api/chats", json!({})).await.json()["id"].as_str().unwrap().to_string();
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/api/chats/{chat_id}/messages"))
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&json!({"content": "word ".repeat(600)})).unwrap()))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let mut body = response.into_body();
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(String::from_utf8_lossy(&first).starts_with("data: {\"reading\": {\"done\": 0, \"total\": "));
+    drop(body);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fake.unread().is_empty() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(fake.unread()[0] > 0);
+    let roles = |chat: Value| -> Vec<String> { chat["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap().to_string()).collect() };
+    assert_eq!(roles(get(&router, &format!("/api/chats/{chat_id}")).await.json()), ["user"]);
+
+    fake.set_pace(None);
+    let events = post(&router, &format!("/api/chats/{chat_id}/regenerate"), json!({})).await.events();
+    let text: String = events.iter().map(|e| e["delta"].as_str().unwrap_or("").to_string()).collect();
+    assert_eq!(text, ANSWER);
+    assert_eq!(events.last().unwrap()["done"], true);
+    assert_eq!(post(&router, &format!("/api/chats/{chat_id}/messages"), json!({"content": "And Berlin?"})).await.events().last().unwrap()["done"], true);
+    assert_eq!(roles(get(&router, &format!("/api/chats/{chat_id}")).await.json()), ["user", "assistant", "user", "assistant"]);
 }

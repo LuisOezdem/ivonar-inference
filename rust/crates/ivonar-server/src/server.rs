@@ -117,6 +117,7 @@ pub fn create_app(config: AppConfig) -> Router {
         .route("/api/download", get(download_state).post(start_download))
         .route("/v1/models", get(models))
         .route("/api/model", post(switch_model))
+        .route("/api/extract", post(extract_file))
         .route("/", get(index))
         .route(LOGO_PATH, get(logo))
         .route("/favicon.ico", get(logo))
@@ -458,6 +459,18 @@ async fn switch_model(State(app): State<Shared>, body: Bytes) -> Reply {
     ok(status)
 }
 
+async fn extract_file(request: Request<Body>) -> Response {
+    let name = crate::extract::file_name(request.headers().get("x-filename").and_then(|v| v.to_str().ok()).unwrap_or(""));
+    let outcome = match axum::body::to_bytes(request.into_body(), crate::extract::MAX_BYTES).await {
+        Ok(bytes) => tokio::task::spawn_blocking(move || crate::extract::extract(&name, &bytes)).await.unwrap_or_else(|_| Err(crate::extract::Failure { status: 500, message: "The file could not be read.".into() })),
+        Err(_) => Err(crate::extract::Failure { status: 413, message: "The file is larger than 20 MB.".into() }),
+    };
+    match outcome {
+        Ok(file) => json_response(StatusCode::OK, &json!({"name": file.name, "text": file.text, "chars": file.chars, "truncated": file.truncated})),
+        Err(failure) => json_response(StatusCode::from_u16(failure.status).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY), &json!({"error": failure.message})),
+    }
+}
+
 async fn index() -> Response {
     let mut response = Response::new(Body::from(INDEX_HTML));
     response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
@@ -698,6 +711,8 @@ async fn delete_chat(State(app): State<Shared>, UrlPath(chat_id): UrlPath<String
     Ok(response)
 }
 
+const REGENERATE_TOP_K: usize = 8;
+
 struct Turn {
     system: Option<String>,
     numbers: Numbers,
@@ -765,7 +780,10 @@ async fn regenerate(State(app): State<Shared>, UrlPath(chat_id): UrlPath<String>
         }
         let history = app.with_system(messages, turn.system.as_deref());
         let toolbox = app.chat_toolbox();
-        let settings = app.prepared(&current, &history, checked_settings(&turn.numbers, &current.defaults()), toolbox.as_ref())?;
+        let mut settings = app.prepared(&current, &history, checked_settings(&turn.numbers, &current.defaults()), toolbox.as_ref())?;
+        if settings.top_k == 1 {
+            settings.top_k = REGENERATE_TOP_K;
+        }
         app.store().drop_answer(&chat_id).map_err(|error| ApiError::new(500, failure_text(&error)))?;
         Ok((app.store().clone(), current, chat_id, history, settings, toolbox))
     })
@@ -785,6 +803,7 @@ fn stream_turn(started: Started, tx: UnboundedSender<String>) {
     let (store, current, chat_id, messages, settings, toolbox) = started;
     let mut pieces: Vec<String> = Vec::new();
     let outcome = current.run(&messages, &settings, toolbox.as_ref(), &mut |event| match event {
+        RunEvent::Reading { done, total } => tx.send(sse(&json!({"reading": {"done": done, "total": total}}))).is_ok(),
         RunEvent::Delta(delta) => {
             pieces.push(delta.clone());
             tx.send(sse(&json!({"delta": delta}))).is_ok()

@@ -7,4 +7,5 @@ pub mod toolloop;
 pub mod tools;
 
 pub use engine::{load_engine, ChatMessage, Engine, EngineInfo, GenerationResult, Settings};
+pub use stream::StreamEvent;
 pub use toolloop::{RunEvent, RunResult};

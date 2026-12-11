@@ -40,7 +40,7 @@ pub struct ModelArgs {
     pub no_speculation: bool,
     #[arg(long, default_value = DEFAULT_CACHE_MODE, value_parser = CACHE_MODES, help = "What the GPU kernels cache per position: latent keeps the INT8 latent and the float16 rotary keys, latent8 also keeps the rotary keys as INT8 codes with float16 group scales, full keeps every head's key and value.")]
     pub cache_mode: String,
-    #[arg(long, allow_hyphen_values = true, help = "System message placed before every conversation. Pass an empty string to send none. The default names the model and ends with the current date and time.")]
+    #[arg(long, allow_hyphen_values = true, help = "System message placed before every conversation. Pass an empty string to send none. The default asks for direct answers and ends with the current date and time.")]
     pub system: Option<String>,
     #[arg(long, help = "Leave the line with the current date and time out of the default system message.")]
     pub no_date: bool,
@@ -554,6 +554,7 @@ fn answer_in_terminal(engine: &dyn Backend, messages: &[ChatMessage], toolbox: O
     ANSWERING.store(true, Ordering::SeqCst);
     let run = engine.run(messages, &settings, toolbox, &mut |event| {
         let shown = match event {
+            RunEvent::Reading { .. } => String::new(),
             RunEvent::Delta(delta) => {
                 if toolbox.is_some() {
                     visible.feed(&delta)
