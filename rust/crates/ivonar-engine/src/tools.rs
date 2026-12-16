@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::clock::Moment;
+use crate::clock::{days_from_civil, Now};
+use crate::repair;
+use crate::zones::{self, Place};
 
 pub const TOOL_CALL_OPEN: &str = "<tool_call>";
 pub const TOOL_CALL_CLOSE: &str = "</tool_call>";
@@ -15,6 +17,8 @@ pub const TOOLS_HEADER: &str = "XML tools:";
 pub const FINAL_ANSWER: &str = "final_answer";
 pub const CALCULATOR: &str = "calculator";
 pub const DATETIME_TOOL: &str = "get_current_datetime";
+const FOLLOWING: usize = 5;
+pub const DIFFERENCE: &str = "compared with the user";
 pub const BUILTIN_TOOLS: [&str; 2] = [CALCULATOR, DATETIME_TOOL];
 pub const DATE_USAGE: &str =
     "dates only work as a difference: days_between(2026-12-03, 2026-12-25) or 2026-12-25 - 2026-12-03";
@@ -29,6 +33,8 @@ const MAX_EXPONENT: f64 = 10_000.0;
 const MAX_INT_BITS: u64 = 4_000;
 const MAX_DEPTH: usize = 60;
 const MAX_PARENS: usize = 200;
+const MAX_STEPS: usize = 10;
+const MAX_STEP_LENGTH: usize = 80;
 const MAX_JSON_DEPTH: usize = 1000;
 const MAX_INT_DIGITS: usize = 4300;
 const TOO_LARGE: &str = "the result is too large";
@@ -1571,7 +1577,7 @@ fn date_text_ends(chars: &[char], start: usize) -> Vec<usize> {
     ends
 }
 
-fn days_in_month(year: i64, month: i64) -> i64 {
+pub(crate) fn days_in_month(year: i64, month: i64) -> i64 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -1583,16 +1589,6 @@ fn days_in_month(year: i64, month: i64) -> i64 {
             }
         }
     }
-}
-
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let month_index = (month + 9) % 12;
-    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
 }
 
 fn day_number(text: &[char]) -> Result<i64, String> {
@@ -1805,6 +1801,44 @@ fn replace_root(text: &str) -> String {
     out
 }
 
+pub fn plain_number(number: &str) -> String {
+    let grouped = |text: &str| text.split('.').skip(1).all(|group| group.len() == 3);
+    match number.split_once(',') {
+        Some((whole, rest)) if !rest.contains([',', '.']) && grouped(whole) && (rest.len() != 3 || whole.contains('.')) => format!("{}.{rest}", whole.replace('.', "")),
+        None if number.matches('.').count() > 1 && grouped(number) => number.replace('.', ""),
+        _ => number.to_string(),
+    }
+}
+
+pub fn decimal_commas(text: &str) -> String {
+    let chars = chars_of(text);
+    let letter = |index: usize| chars[index].is_ascii_alphabetic();
+    let names = |index: usize| letter(index) && (!matches!(chars[index], 'x' | 'X') || (index > 0 && letter(index - 1)));
+    if (1..chars.len()).any(|index| chars[index] == '(' && names(index - 1)) {
+        return text.to_string();
+    }
+    each_number(text, |number, _| plain_number(number))
+}
+
+pub fn each_number(text: &str, mut read: impl FnMut(&str, &str) -> String) -> String {
+    let chars = chars_of(text);
+    let mut out = String::new();
+    let mut position = 0;
+    while position < chars.len() {
+        let inside = |index: usize| is_decimal(chars[index]) || (index > position && matches!(chars[index], '.' | ',') && decimals_at(&chars, index + 1, 1));
+        let end = (position..chars.len()).find(|index| !inside(*index)).unwrap_or(chars.len());
+        if end == position {
+            out.push(chars[position]);
+            position += 1;
+        } else {
+            let (number, rest): (String, String) = (chars[position..end].iter().collect(), chars[end..].iter().take(FOLLOWING).collect());
+            out.push_str(&read(&number, &rest));
+            position = end;
+        }
+    }
+    out
+}
+
 fn remove_thousands(text: &str) -> String {
     let chars = chars_of(text);
     let mut out = String::new();
@@ -1851,13 +1885,10 @@ fn replace_percent_of(text: &str) -> String {
     while position < chars.len() {
         if chars[position] == '%' {
             let start = skip_space(&chars, position + 1);
-            if start + 2 <= chars.len()
-                && chars[start].eq_ignore_ascii_case(&'o')
-                && chars[start + 1].eq_ignore_ascii_case(&'f')
-                && (start + 2 >= chars.len() || !is_word(chars[start + 2]))
-            {
+            let word: String = chars[start..].iter().take_while(|c| is_word(**c)).map(char::to_ascii_lowercase).collect();
+            if word == "of" || word == "von" {
                 out.push_str("% *");
-                position = start + 2;
+                position = start + word.len();
                 continue;
             }
         }
@@ -1912,7 +1943,7 @@ pub fn normalize_expression(expression: &str) -> Result<String, String> {
     for (symbol, spelled) in [("\u{3c0}", " pi "), ("\u{221a}", " sqrt "), ("\u{b2}", "**2"), ("\u{b3}", "**3"), ("^", "**")] {
         text = text.replace(symbol, spelled);
     }
-    let text = remove_assignment(&replace_percent_of(&replace_times(&remove_thousands(&text))));
+    let text = remove_assignment(&replace_percent_of(&replace_times(&remove_thousands(&decimal_commas(&text)))));
     let text = remove_trailing_equals(py_strip(&text));
     let text = py_strip(py_strip(&text).trim_end_matches('?')).to_string();
     let tokens = calc_tokens(&text)?;
@@ -2067,6 +2098,20 @@ enum Node {
     Binary(BinaryOp, Box<Node>, Box<Node>),
     Call(Box<Node>, Vec<Node>, bool),
     Other(&'static str),
+}
+
+impl BinaryOp {
+    fn symbol(self) -> &'static str {
+        match self {
+            BinaryOp::Add => "+",
+            BinaryOp::Sub => "-",
+            BinaryOp::Mul => "*",
+            BinaryOp::Div => "/",
+            BinaryOp::FloorDiv => "//",
+            BinaryOp::Mod => "%",
+            BinaryOp::Pow => "**",
+        }
+    }
 }
 
 type Rule = fn(&mut Parser) -> Option<Node>;
@@ -3102,7 +3147,7 @@ fn call_function(name: &str, arguments: &[Number]) -> Result<Number, String> {
     }
 }
 
-fn evaluate(node: &Node, depth: usize) -> Result<Number, String> {
+fn evaluate(node: &Node, depth: usize, steps: &mut Vec<String>) -> Result<Number, String> {
     if depth > MAX_DEPTH {
         return Err("the expression is nested too deeply".to_string());
     }
@@ -3112,7 +3157,7 @@ fn evaluate(node: &Node, depth: usize) -> Result<Number, String> {
         Node::Keyword => Err("only numbers are allowed".to_string()),
         Node::Name(name) => constant(name).map(Number::Float).ok_or_else(|| format!("unknown name: {name}")),
         Node::Unary(minus, operand) => {
-            let value = evaluate(operand, depth + 1)?;
+            let value = evaluate(operand, depth + 1, steps)?;
             Ok(match (minus, value) {
                 (false, value) => value,
                 (true, Number::Int(number)) => Number::Int(number.negated()),
@@ -3120,9 +3165,11 @@ fn evaluate(node: &Node, depth: usize) -> Result<Number, String> {
             })
         }
         Node::Binary(op, left, right) => {
-            let left = evaluate(left, depth + 1)?;
-            let right = evaluate(right, depth + 1)?;
-            binary(*op, &left, &right)
+            let left = evaluate(left, depth + 1, steps)?;
+            let right = evaluate(right, depth + 1, steps)?;
+            let value = binary(*op, &left, &right)?;
+            steps.push(format!("{} {} {} = {}", format_number(&left), op.symbol(), format_number(&right), format_number(&value)));
+            Ok(value)
         }
         Node::Call(function, arguments, keywords) => {
             let name = match function.as_ref() {
@@ -3134,14 +3181,21 @@ fn evaluate(node: &Node, depth: usize) -> Result<Number, String> {
                 return Err(format!("{name} takes one or two plain arguments"));
             }
             let values =
-                arguments.iter().map(|argument| evaluate(argument, depth + 1)).collect::<Result<Vec<_>, _>>()?;
-            check_size(call_function(name, &values)?)
+                arguments.iter().map(|argument| evaluate(argument, depth + 1, steps)).collect::<Result<Vec<_>, _>>()?;
+            let value = check_size(call_function(name, &values)?)?;
+            let shown: Vec<String> = values.iter().map(format_number).collect();
+            steps.push(format!("{name}({}) = {}", shown.join(", "), format_number(&value)));
+            Ok(value)
         }
         Node::Other(kind) => Err(format!("unsupported syntax: {kind}")),
     }
 }
 
 pub fn evaluate_expression(expression: &str) -> Result<Number, String> {
+    worked(expression).map(|(value, _)| value)
+}
+
+fn worked(expression: &str) -> Result<(Number, Vec<String>), String> {
     if py_strip(expression).is_empty() {
         return Err("the expression is empty".to_string());
     }
@@ -3155,12 +3209,31 @@ pub fn evaluate_expression(expression: &str) -> Result<Number, String> {
     let tree = lex(&text)
         .and_then(|tokens| Parser { tokens, pos: 0, memo: HashMap::new() }.parse())
         .ok_or_else(|| "the expression is not valid arithmetic".to_string())?;
-    evaluate(&tree, 1)
+    let mut steps = Vec::new();
+    let value = evaluate(&tree, 1, &mut steps)?;
+    Ok((value, steps))
+}
+
+fn time_difference(expression: &str) -> Option<String> {
+    let inside = expression.trim().strip_prefix("time_between(").and_then(|rest| rest.strip_suffix(')'));
+    let plain = |text: &str| text.chars().all(|c| c.is_ascii_digit() || " :,-\u{2212}\u{2013}amp.AMP".contains(c));
+    let &[first, second] = repair::times(inside.unwrap_or(expression)).as_slice() else { return None };
+    let minutes = if inside.is_some() { second - first } else { first - second };
+    plain(inside.unwrap_or(expression)).then(|| repair::length(minutes.rem_euclid(24 * 60)))
 }
 
 pub fn calculator(expression: &str) -> String {
-    match evaluate_expression(expression) {
-        Ok(value) => dumps(&Json::object(vec![("result", Json::Str(format_number(&value)))])),
+    if let Some(length) = time_difference(expression) {
+        return dumps(&Json::object(vec![("result", Json::Str(length))]));
+    }
+    match worked(expression) {
+        Ok((value, steps)) => {
+            let mut fields = vec![("result", Json::Str(format_number(&value)))];
+            if (2..=MAX_STEPS).contains(&steps.len()) && steps.iter().all(|step| step.len() <= MAX_STEP_LENGTH) {
+                fields.push(("steps", Json::Array(steps.into_iter().map(Json::Str).collect())));
+            }
+            dumps(&Json::object(fields))
+        }
         Err(error) => error_result(&error),
     }
 }
@@ -3209,12 +3282,21 @@ pub fn datetime_definition() -> Json {
             "function",
             Json::object(vec![
                 ("name", Json::str(DATETIME_TOOL)),
-                ("description", Json::str("Returns the current date, the weekday and the current time in UTC.")),
+                ("description", Json::str("Returns the current date, the weekday and the current local time, for the user or for another place.")),
                 (
                     "parameters",
                     Json::object(vec![
                         ("type", Json::str("object")),
-                        ("properties", Json::Object(Vec::new())),
+                        (
+                            "properties",
+                            Json::object(vec![(
+                                "place",
+                                Json::object(vec![
+                                    ("type", Json::str("string")),
+                                    ("description", Json::str("A city or country, only when the user asks about one")),
+                                ]),
+                            )]),
+                        ),
                         ("required", Json::Array(Vec::new())),
                     ]),
                 ),
@@ -3804,26 +3886,55 @@ impl VisibleText {
     }
 }
 
-pub type Clock = Arc<dyn Fn() -> Moment + Send + Sync>;
+pub type Clock = Arc<dyn Fn() -> Now + Send + Sync>;
 
 pub fn system_clock() -> Clock {
-    Arc::new(Moment::now)
+    Arc::new(Now::read)
 }
 
-pub fn moment_at(year: i64, month: i64, day: i64, hour: i64, minute: i64) -> Moment {
-    Moment::from_unix(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60)
-}
-
-pub fn date_fields(moment: &Moment) -> JsonMap {
+fn local_fields(seconds: i64, offset: i64) -> JsonMap {
+    let moment = Now { seconds, offset }.moment();
     vec![
         ("date".to_string(), Json::Str(moment.date())),
         ("weekday".to_string(), Json::str(moment.weekday_name())),
-        ("time_utc".to_string(), Json::Str(moment.time())),
+        ("time".to_string(), Json::Str(moment.time())),
     ]
 }
 
-pub fn current_datetime(clock: &Clock) -> String {
-    dumps(&Json::Object(date_fields(&clock())))
+fn compared(ahead: i64) -> String {
+    match ahead {
+        0 => "same time".to_string(),
+        _ => format!("{} {}", repair::hours_and_minutes(ahead.abs()), if ahead > 0 { "ahead" } else { "behind" }),
+    }
+}
+
+pub fn current_datetime(now: Now, place: &str) -> String {
+    let place = place.trim();
+    if place.is_empty() {
+        return dumps(&Json::Object(local_fields(now.seconds, now.offset)));
+    }
+    let mut fields = vec![("place".to_string(), Json::str(place))];
+    match zones::find(place) {
+        Some(Place::One(zone)) => {
+            let offset = zone.offset(now.seconds);
+            fields.extend(local_fields(now.seconds, offset));
+            fields.push((DIFFERENCE.to_string(), Json::Str(compared(offset - now.offset))));
+        }
+        Some(Place::Several(cities)) => {
+            let moments: Vec<_> = cities.iter().map(|(city, zone)| (city, Now { seconds: now.seconds, offset: zone.offset(now.seconds) }.moment())).collect();
+            if let Some((_, first)) = moments.first() {
+                fields.push(("date".to_string(), Json::Str(first.date())));
+                fields.push(("weekday".to_string(), Json::str(first.weekday_name())));
+            }
+            let times = moments.iter().map(|(city, moment)| (city.to_string(), Json::Str(moment.time()))).collect();
+            fields.push(("times".to_string(), Json::Object(times)));
+        }
+        None => {
+            fields = vec![("error".to_string(), Json::Str(format!("the time zone of {place} is not known")))];
+            fields.extend(local_fields(now.seconds, now.offset).into_iter().map(|(key, value)| (format!("{key} of the user"), value)));
+        }
+    }
+    dumps(&Json::Object(fields))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3884,7 +3995,10 @@ impl ToolConfig {
                 }),
                 DATETIME_TOOL => {
                     let now = self.now.clone();
-                    Arc::new(move |_: &[(String, Json)]| Ok(current_datetime(&now)))
+                    Arc::new(move |arguments: &[(String, Json)]| {
+                        let place = arguments.iter().find_map(|(_, value)| value.as_str()).unwrap_or_default();
+                        Ok(current_datetime(now(), place))
+                    })
                 }
                 _ => continue,
             };
@@ -4105,13 +4219,14 @@ impl Toolbox {
         } else {
             named_dates(&call.arguments)
         };
-        if dates.len() != 2 {
-            return None;
-        }
+        let expression = match (dates.as_slice(), lookup(&call.arguments, "expression").and_then(Json::as_str)) {
+            ([start, end], _) => format!("days_between({start}, {end})"),
+            (_, Some(expression)) => expression.to_string(),
+            _ => return None,
+        };
         let mut routed = call.clone();
         routed.name = CALCULATOR.to_string();
-        routed.arguments =
-            vec![("expression".to_string(), Json::Str(format!("days_between({}, {})", dates[0], dates[1])))];
+        routed.arguments = vec![("expression".to_string(), Json::Str(expression))];
         routed.error = None;
         routed.raw_arguments = None;
         routed.argument_list = None;
@@ -4164,7 +4279,7 @@ fn is_iso_date(text: &str) -> bool {
 
 fn is_days_between(name: &str) -> bool {
     let last = py_strip(name).rsplit('.').next().unwrap_or("");
-    last.replace(['-', ' '], "_").to_lowercase() == "days_between"
+    ["days_between", "time_between"].contains(&last.replace(['-', ' '], "_").to_lowercase().as_str())
 }
 
 fn date_role(key: &str) -> Option<&'static str> {
@@ -4427,6 +4542,7 @@ pub fn final_answer_text(call: &ToolCall) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::seconds_at;
 
     const CALCULATOR_LINE: &str = r#"{"type": "function", "function": {"name": "calculator", "description": "Evaluates an arithmetic expression and returns the numeric result. Supports + - * / // % ** and parentheses, the constants pi and e, and the functions sqrt, log, log10, exp, sin, cos, tan, abs, round, floor and ceil. Days between two dates: days_between(2026-12-03, 2026-12-25) or 2026-12-25 - 2026-12-03.", "parameters": {"type": "object", "properties": {"expression": {"type": "string", "description": "The expression to evaluate, for example \"(12.5 * 4) / 3\"."}}, "required": ["expression"]}}}"#;
 
@@ -4443,7 +4559,10 @@ mod tests {
     }
 
     fn result_of(expression: &str) -> Json {
-        loads(&calculator(expression)).expect("calculator output is JSON")
+        match loads(&calculator(expression)).expect("calculator output is JSON") {
+            Json::Object(fields) => Json::Object(fields.into_iter().filter(|(key, _)| key != "steps").collect()),
+            other => other,
+        }
     }
 
     fn ok(value: &str) -> Json {
@@ -4475,8 +4594,8 @@ mod tests {
         loads(&toolbox.execute(call).expect("execute")).expect("JSON result")
     }
 
-    fn now() -> Moment {
-        moment_at(2026, 12, 2, 14, 5)
+    fn now() -> Now {
+        Now { seconds: seconds_at(2026, 12, 2, 13, 5), offset: 60 }
     }
 
     fn fixed_clock() -> Clock {
@@ -4564,6 +4683,8 @@ mod tests {
         assert_eq!(format_number(&Number::Float(-2.5)), "-2.5");
         assert_eq!(calculator("2 + 2"), r#"{"result": "4"}"#);
         assert_eq!(calculator("1 / 0"), r#"{"error": "division by zero"}"#);
+        assert_eq!(calculator("(17 * 23 + 4) / 5"), r#"{"result": "79", "steps": ["17 * 23 = 391", "391 + 4 = 395", "395 / 5 = 79"]}"#);
+        assert_eq!(calculator("sqrt(144) + 5^3"), r#"{"result": "137", "steps": ["sqrt(144) = 12", "5 ** 3 = 125", "12 + 125 = 137"]}"#);
     }
 
     #[test]
@@ -4680,6 +4801,8 @@ mod tests {
             assert_eq!(prepared.id, found[0].id);
             assert_eq!(executed(&toolbox, &found[0]), ok("22"));
         }
+        let times = ToolCall::new("days_between", map(&[("expression", s("17:15 - 08:30"))]));
+        assert_eq!(executed(&toolbox, &times), ok("525 minutes (8 hours 45 minutes)"));
     }
 
     #[test]
@@ -4813,6 +4936,11 @@ mod tests {
             ("17 % 5", "2"),
             ("3 x 4", "12"),
             ("$1,200 \u{d7} 3", "3600"),
+            ("17,5 * (3 + 4)", "122.5"),
+            ("1.250,50 * 2", "2501"),
+            ("1.250.000 / 2", "625000"),
+            ("19 % von 2.480,00", "471.2"),
+            ("max(17,5)", "17"),
             ("\u{2212}5 + 2", "-3"),
             ("10 \u{2013} 4", "6"),
             ("2(3+4)", "14"),
@@ -4873,7 +5001,7 @@ mod tests {
     }
 
     #[test]
-    fn the_datetime_tool_is_on_by_default_and_answers_in_utc() {
+    fn the_datetime_tool_is_on_by_default_and_answers_in_local_time() {
         let config = ToolConfig::default().with_clock(fixed_clock());
         assert_eq!(config.enabled(), strings(&["calculator", "get_current_datetime"]));
         let toolbox = box_of(&config, &[]);
@@ -4881,23 +5009,27 @@ mod tests {
         assert!(toolbox.lines().contains(&line));
         assert_eq!(
             line,
-            r#"{"type": "function", "function": {"name": "get_current_datetime", "description": "Returns the current date, the weekday and the current time in UTC.", "parameters": {"type": "object", "properties": {}, "required": []}}}"#
+            r#"{"type": "function", "function": {"name": "get_current_datetime", "description": "Returns the current date, the weekday and the current local time, for the user or for another place.", "parameters": {"type": "object", "properties": {"place": {"type": "string", "description": "A city or country, only when the user asks about one"}}, "required": []}}}"#
         );
         let result = toolbox.execute(&ToolCall::new(DATETIME_TOOL, Vec::new())).unwrap();
-        assert_eq!(result, r#"{"date": "2026-12-02", "weekday": "Wednesday", "time_utc": "14:05"}"#);
-        assert_eq!(toolbox.execute(&ToolCall::new(DATETIME_TOOL, map(&[("timezone", s("CET"))]))).unwrap(), result);
-        assert_eq!(current_datetime(&fixed_clock()), result);
+        assert_eq!(result, r#"{"date": "2026-12-02", "weekday": "Wednesday", "time": "14:05"}"#);
         assert_eq!(quiet().enabled(), strings(&["calculator"]));
     }
 
     #[test]
-    fn date_fields_are_utc_calendar_fields() {
-        let fields = date_fields(&moment_at(2026, 12, 6, 23, 59));
-        assert_eq!(fields, map(&[("date", s("2026-12-06")), ("weekday", s("Sunday")), ("time_utc", s("23:59"))]));
-        let january: Clock = Arc::new(|| moment_at(2027, 1, 1, 0, 0));
-        assert_eq!(current_datetime(&january), r#"{"date": "2027-01-01", "weekday": "Friday", "time_utc": "00:00"}"#);
-        let early = date_fields(&moment_at(1969, 12, 31, 23, 30));
-        assert_eq!(early, map(&[("date", s("1969-12-31")), ("weekday", s("Wednesday")), ("time_utc", s("23:30"))]));
+    fn the_datetime_tool_answers_for_other_places() {
+        let toolbox = box_of(&ToolConfig::default().with_clock(fixed_clock()), &[]);
+        let ask = |key: &str, place: &str| toolbox.execute(&ToolCall::new(DATETIME_TOOL, map(&[(key, s(place))]))).unwrap();
+        assert_eq!(ask("place", "Tokyo"), r#"{"place": "Tokyo", "date": "2026-12-02", "weekday": "Wednesday", "time": "22:05", "compared with the user": "8 hours ahead"}"#);
+        assert!(ask("place", "Mumbai").contains(r#""time": "18:35", "compared with the user": "4 hours 30 minutes ahead"}"#));
+        assert!(ask("place", "Paris").contains(r#""time": "14:05", "compared with the user": "same time"}"#));
+        assert_eq!(ask("city", "New York"), r#"{"place": "New York", "date": "2026-12-02", "weekday": "Wednesday", "time": "08:05", "compared with the user": "6 hours behind"}"#);
+        assert_eq!(ask("place", "USA"), r#"{"place": "USA", "date": "2026-12-02", "weekday": "Wednesday", "times": {"New York": "08:05", "Chicago": "07:05", "Denver": "06:05", "Los Angeles": "05:05"}}"#);
+        let unknown = ask("place", "Atlantis");
+        assert!(is_failed_result(&unknown) && unknown.contains("\"time of the user\": \"14:05\""));
+        assert_eq!(ask("place", " "), ask("place", ""));
+        let midnight = Now { seconds: seconds_at(2026, 12, 31, 23, 30), offset: 60 };
+        assert_eq!(current_datetime(midnight, ""), r#"{"date": "2027-01-01", "weekday": "Friday", "time": "00:30"}"#);
     }
 
     #[test]
@@ -4908,9 +5040,8 @@ mod tests {
     }
 
     #[test]
-    fn the_datetime_result_has_only_the_date_weekday_and_time() {
-        let today: Clock = Arc::new(|| moment_at(2026, 12, 3, 9, 0));
-        let text = current_datetime(&today);
+    fn the_datetime_result_leaves_out_calendar_trivia() {
+        let text = current_datetime(now(), "");
         assert!(!["day_of_year", "days_left", "days_in_year", "iso_week"].iter().any(|word| text.contains(word)));
         assert_eq!(result_of("days_between(2026-12-03, 2026-12-25)"), ok("22"));
     }
@@ -4926,6 +5057,15 @@ mod tests {
         ] {
             assert_eq!(result_of(expression), ok("22"), "{expression}");
         }
+    }
+
+    #[test]
+    fn the_calculator_subtracts_clock_times() {
+        assert_eq!(result_of("17:10 - 14:35"), ok("155 minutes (2 hours 35 minutes)"));
+        assert_eq!(result_of("06:30 - 23:00"), ok("450 minutes (7 hours 30 minutes)"));
+        assert_eq!(result_of("4:15 PM - 7:30 AM"), ok("525 minutes (8 hours 45 minutes)"));
+        assert_eq!(result_of("time_between(13:05, 13:50)"), ok("45 minutes"));
+        assert!(is_failed_result(&calculator("17:10 - 14:35 * 2")) && is_failed_result(&calculator("17:10")));
     }
 
     #[test]
@@ -5022,7 +5162,7 @@ mod tests {
             ("0000-01-01 - 0001-01-01".into(), r#"{"error": "the expression is not valid arithmetic: 0000-01-01 is not a valid date"}"#),
         ];
         for (expression, expected) in cases {
-            assert_eq!(calculator(&expression), expected, "{expression}");
+            assert_eq!(dumps(&result_of(&expression)), expected, "{expression}");
         }
         assert_eq!(calculator_value(&Json::Float(12.5)), r#"{"result": "12.5"}"#);
         let listed = Json::Array(vec![Json::int(1), s("2+2")]);

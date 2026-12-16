@@ -17,12 +17,10 @@ pub const ATTR_MAX_SHARED_PER_BLOCK: c_int = 8;
 pub const ATTR_MULTIPROCESSOR_COUNT: c_int = 16;
 pub const ATTR_CAPABILITY_MAJOR: c_int = 75;
 pub const ATTR_CAPABILITY_MINOR: c_int = 76;
-pub const ATTR_MAX_SHARED_PER_BLOCK_OPTIN: c_int = 97;
 pub const ATTR_MAX_PERSISTING_L2: c_int = 108;
 pub const ATTR_MAX_ACCESS_WINDOW: c_int = 109;
 pub const FUNC_MAX_THREADS: c_int = 0;
 pub const FUNC_STATIC_SHARED: c_int = 1;
-pub const FUNC_MAX_DYNAMIC_SHARED: c_int = 8;
 const LIMIT_PERSISTING_L2: c_int = 6;
 const STREAM_ATTRIBUTE_ACCESS_WINDOW: c_int = 1;
 const CAPTURE_THREAD_LOCAL: c_int = 1;
@@ -142,7 +140,6 @@ api! {
     module_load = "cuModuleLoadDataEx"(*mut Module, *const c_void, c_uint, *mut c_int, *mut *mut c_void);
     module_function = "cuModuleGetFunction"(*mut Function, Module, *const c_char);
     func_attribute = "cuFuncGetAttribute"(*mut c_int, c_int, Function);
-    func_set_attribute = "cuFuncSetAttribute"(Function, c_int, c_int);
     mem_alloc = "cuMemAlloc_v2"(*mut Ptr, usize);
     mem_free = "cuMemFree_v2"(Ptr);
     mem_alloc_host = "cuMemAllocHost_v2"(*mut *mut c_void, usize);
@@ -288,10 +285,6 @@ impl Gpu {
         let mut value = 0;
         check(unsafe { (self.api.func_attribute)(&mut value, attribute, function) }, "cuFuncGetAttribute")?;
         Ok(value)
-    }
-
-    pub fn allow_shared(&self, function: Function, bytes: usize) -> Result<()> {
-        check(unsafe { (self.api.func_set_attribute)(function, FUNC_MAX_DYNAMIC_SHARED, bytes as c_int) }, "cuFuncSetAttribute")
     }
 
     pub fn reserve_persisting(&self, bytes: usize) -> Result<()> {

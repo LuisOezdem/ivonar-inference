@@ -1,4 +1,4 @@
-pub const TILE: usize = 32;
+pub const TILE: usize = 64;
 pub const THREADS: usize = 256;
 pub const CHUNK: usize = 64;
 pub const MAX_TOP_K: usize = 256;
@@ -11,11 +11,12 @@ pub const LATENT_SHARED_LIMIT: usize = 46 * 1024;
 pub const LATENT_MAX_SPLITS: usize = 1024;
 pub const LATENT_MIN_TILES: usize = 1;
 pub const LATENT8_GROUP: usize = 8;
+pub const LATENT_LEAD: usize = 4;
 
 pub struct Variant {
     pub arch: u32,
     pub defines: &'static str,
-    pub ptx: &'static str,
+    pub ptx: &'static [u8],
 }
 
 #[derive(Clone, Debug)]
@@ -41,9 +42,8 @@ pub struct Plan {
     pub max_chunks: usize,
     pub rope_group: usize,
     pub head_split: usize,
-    pub mma: Option<(usize, usize)>,
-    pub mma_shared: (usize, usize),
-    pub mma_threads: (usize, usize),
+    pub tensor: bool,
+    pub sweep: bool,
 }
 
 impl Shape {
@@ -85,52 +85,8 @@ pub fn latent_head_split(heads: usize, rope_group: usize, latent: usize, rope: u
     })
 }
 
-pub fn mma_shared_bytes(
-    rows: usize,
-    split: usize,
-    heads: usize,
-    rope_group: usize,
-    latent: usize,
-    rope: usize,
-    key_group: Option<usize>,
-) -> usize {
-    let block_heads = heads / split;
-    let head_rows = rows * block_heads;
-    let padded = head_rows.div_ceil(8) * 8;
-    let query_row = latent + rope.div_ceil(16) * 16 + 8;
-    let keys = block_heads / rope_group;
-    let mut fields: Vec<(usize, usize)> = vec![(2 * padded * query_row * 2, 2), (16 * (latent + 16), 16)];
-    match key_group {
-        None => fields.push((16 * keys * rope * 2, 16)),
-        Some(group) => {
-            fields.push((16 * keys * rope, 16));
-            fields.push((16 * keys * (rope / group) * 4, 4));
-        }
-    }
-    fields.extend([(2 * padded * 24 * 2, 2), (16 * 4, 4), (padded * 4, 4), (padded * 2 * 4, 4)]);
-    let mut size: usize = 0;
-    for (bytes, align) in fields {
-        size = size.div_ceil(align) * align + bytes;
-    }
-    size.div_ceil(16) * 16
-}
-
-pub fn latent_mma_splits(
-    heads: usize,
-    rope_group: usize,
-    latent: usize,
-    rope: usize,
-    limit: usize,
-    key_group: Option<usize>,
-) -> Option<(usize, usize)> {
-    let fits = |rows: usize, split: usize| {
-        heads.is_multiple_of(split)
-            && (heads / split).is_multiple_of(rope_group)
-            && mma_shared_bytes(rows, split, heads, rope_group, latent, rope, key_group) <= limit
-    };
-    let one = (1..=heads).find(|split| fits(1, *split))?;
-    let two = (2 * one..=heads).find(|split| fits(2, *split)).or_else(|| (1..=heads).find(|split| fits(2, *split)))?;
-    Some((one, two))
+pub fn sweep_record(latent: usize, rope: usize) -> usize {
+    2 * latent + 2 * rope + 16
 }
 
 fn latent_problem(shape: &Shape) -> Option<String> {
@@ -189,7 +145,7 @@ pub fn resolve_mode(shape: &Shape, requested: &str) -> Result<(String, Option<St
     }
 }
 
-pub fn plan(shape: &Shape, requested: &str, mma_limit: Option<usize>) -> Result<Plan, String> {
+pub fn plan(shape: &Shape, requested: &str, tensor: bool) -> Result<Plan, String> {
     let (mode, note) = resolve_mode(shape, requested)?;
     let rope_group = shape.rope_group();
     let max_chunks = shape.max_chunks();
@@ -200,31 +156,17 @@ pub fn plan(shape: &Shape, requested: &str, mma_limit: Option<usize>) -> Result<
         ("TILE".into(), TILE as i64),
         ("ROPE_GROUP".into(), rope_group as i64),
     ];
+    if tensor {
+        defines.push(("TENSOR_CORES".into(), 1));
+    }
+    let sweep = tensor && mode != "full" && shape.latent.is_multiple_of(64) && shape.rope_dim == 32;
     let mut head_split = 1;
-    let mut mma = None;
-    let mut mma_shared = (0, 0);
-    let mut mma_threads = (0, 0);
     if mode != "full" {
-        let int8 = mode == "latent8";
-        let key_group = if int8 { Some(LATENT8_GROUP) } else { None };
-        if let Some(limit) = mma_limit {
-            mma = latent_mma_splits(shape.heads, rope_group, shape.latent, shape.rope_dim, limit, key_group);
-        }
-        if let Some((one, two)) = mma {
-            mma_shared = (
-                mma_shared_bytes(1, one, shape.heads, rope_group, shape.latent, shape.rope_dim, key_group),
-                mma_shared_bytes(2, two, shape.heads, rope_group, shape.latent, shape.rope_dim, key_group),
-            );
-            mma_threads = (32 * (shape.heads / one).div_ceil(8), 32 * (2 * shape.heads / two).div_ceil(8));
-            defines.push(("LATENT_MMA".into(), 1));
-            defines.push(("MMA_SPLIT_ONE".into(), one as i64));
-            defines.push(("MMA_SPLIT_TWO".into(), two as i64));
-        }
         head_split = latent_head_split(shape.heads, rope_group, shape.latent, shape.rope_dim)
             .ok_or_else(|| "the latent attention queries do not fit the shared memory of a block".to_string())?;
         defines.push(("LATENT_SIMT".into(), 1));
         defines.push(("HEAD_SPLIT".into(), head_split as i64));
-        if int8 {
+        if mode == "latent8" {
             defines.push(("ROPE_INT8".into(), 1));
             defines.push(("ROPE_QG".into(), LATENT8_GROUP as i64));
         }
@@ -236,7 +178,7 @@ pub fn plan(shape: &Shape, requested: &str, mma_limit: Option<usize>) -> Result<
         defines.push(("LAT_MIN_TILES".into(), LATENT_MIN_TILES as i64));
     }
     defines.sort();
-    Ok(Plan { mode, note, defines, max_chunks, rope_group, head_split, mma, mma_shared, mma_threads })
+    Ok(Plan { mode, note, defines, max_chunks, rope_group, head_split, tensor, sweep })
 }
 
 pub fn define_key(defines: &[(String, i64)]) -> String {

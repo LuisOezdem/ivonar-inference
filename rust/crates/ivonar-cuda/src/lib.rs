@@ -5,8 +5,9 @@ mod kernels {
     include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
 }
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use driver::{Buffer, Function, Gpu, GraphHandle, HostBuffer, Module, Ptr, StreamHandle};
+use flate2::read::ZlibDecoder;
 use half::f16;
 use ivonar_model::config::Config;
 use ivonar_model::reference::{Rope, DT_MAX, DT_MIN, NORM_CLIP, NORM_EPS};
@@ -14,6 +15,7 @@ use ivonar_model::weights::{Block, Mixer, Ternary, Weights};
 use plan::{Plan, Shape, TILE};
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::io::Read;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -34,6 +36,12 @@ const TILE_SPLITS: usize = 1;
 const LATENT_THREADS: usize = 128;
 const LATENT_BLOCKS_PER_SM: usize = 3;
 const LATENT_TILE_SPLITS: usize = 16;
+const SWEEP_ROWS: usize = 16;
+const MMA_ROWS: usize = 16;
+const MMA_STACKS: usize = 2;
+const WIDE_FEATURES: usize = 4096;
+const WIDE_PARTS: usize = 4;
+const WIDE_STACKS: usize = 3;
 const SAMPLE_THREADS: usize = 1024;
 const BURST: usize = 16;
 const SPECULATION_BURSTS: [usize; 4] = [1, 2, 4, 8];
@@ -250,7 +258,6 @@ struct Launch {
     name: String,
     grid: [u32; 3],
     block: [u32; 3],
-    shared: u32,
     values: Box<[u64]>,
     params: Box<[*mut c_void]>,
     prefetch: Option<usize>,
@@ -271,7 +278,7 @@ impl Launch {
                 self.block[0],
                 self.block[1],
                 self.block[2],
-                self.shared,
+                0,
                 stream.stream,
                 self.params.as_ptr() as *mut *mut c_void,
                 std::ptr::null_mut(),
@@ -303,8 +310,7 @@ struct Inner {
     latent_splits: usize,
     max_len: usize,
     capability: (i32, i32),
-    shared_default: usize,
-    shared_optin: usize,
+    max_shared: usize,
     arch: u32,
     device_name: String,
     weight_bytes: usize,
@@ -320,6 +326,12 @@ unsafe impl Sync for Inner {}
 
 pub struct CudaModel {
     inner: Arc<Inner>,
+}
+
+fn unpacked(ptx: &[u8]) -> Result<String> {
+    let mut text = String::new();
+    ZlibDecoder::new(ptx).read_to_string(&mut text).context("unpacking the CUDA kernels")?;
+    Ok(text)
 }
 
 fn shape_of(weights: &Weights) -> Shape {
@@ -378,11 +390,9 @@ impl CudaModel {
             bail!("ternary kernels need an even head_dim");
         }
         let capability = (gpu.attribute(driver::ATTR_CAPABILITY_MAJOR)?, gpu.attribute(driver::ATTR_CAPABILITY_MINOR)?);
-        let shared_default = gpu.attribute(driver::ATTR_MAX_SHARED_PER_BLOCK)? as usize;
-        let shared_optin = gpu.attribute(driver::ATTR_MAX_SHARED_PER_BLOCK_OPTIN).map(|v| v as usize).unwrap_or(shared_default);
+        let max_shared = gpu.attribute(driver::ATTR_MAX_SHARED_PER_BLOCK)? as usize;
         let sms = gpu.attribute(driver::ATTR_MULTIPROCESSOR_COUNT)? as usize;
-        let mma_limit = if capability.0 >= 8 { Some(shared_optin) } else { None };
-        let planned = plan::plan(&shape, cache_mode, mma_limit).map_err(|e| anyhow!(e))?;
+        let planned = plan::plan(&shape, cache_mode, capability.0 >= 8).map_err(|e| anyhow!(e))?;
         for block in &weights.blocks {
             if let Mixer::Mamba(m) = &block.mixer {
                 if config.state_dim * shape.head_dim > 1024 || config.state_dim > 512 {
@@ -409,38 +419,7 @@ impl CudaModel {
                     )
                 }
             })?;
-        let module = gpu.load_module(variant.ptx)?;
-        let mut functions = HashMap::new();
-        if planned.mma.is_some() {
-            let sizes = gpu.alloc(8)?;
-            let function = gpu.function(module, "latent_mma_shared")?;
-            let stream = gpu.stream()?;
-            let values: Box<[u64]> = vec![sizes.ptr].into_boxed_slice();
-            let params: Box<[*mut c_void]> = vec![values.as_ptr() as *mut c_void].into_boxed_slice();
-            let probe = Launch {
-                function,
-                name: "latent_mma_shared".into(),
-                grid: [1, 1, 1],
-                block: [32, 1, 1],
-                shared: 0,
-                values,
-                params,
-                prefetch: None,
-                matrix: None,
-            };
-            probe.run(&gpu, &stream)?;
-            let mut measured = [0i32; 2];
-            stream.download(sizes.ptr, &mut measured)?;
-            stream.sync()?;
-            if (measured[0] as usize, measured[1] as usize) != planned.mma_shared {
-                bail!("the MMA attention needs {:?} bytes of shared memory, not {:?}", measured, planned.mma_shared);
-            }
-            for (name, bytes) in [("latent_attention_mma", planned.mma_shared.0), ("latent_attention_mma_pair", planned.mma_shared.1)] {
-                let function = gpu.function(module, name)?;
-                gpu.allow_shared(function, bytes)?;
-                functions.insert(name.to_string(), function);
-            }
-        }
+        let module = gpu.load_module(&unpacked(variant.ptx)?)?;
         let persisting_capacity = {
             let limit = gpu.attribute(driver::ATTR_MAX_PERSISTING_L2).unwrap_or(0);
             let window = gpu.attribute(driver::ATTR_MAX_ACCESS_WINDOW).unwrap_or(0);
@@ -551,7 +530,7 @@ impl CudaModel {
             device_name: gpu.name(),
             gpu,
             module,
-            functions: Mutex::new(functions),
+            functions: Mutex::new(HashMap::new()),
             final_norm_host: weights.final_norm.clone(),
             config,
             shape,
@@ -570,8 +549,7 @@ impl CudaModel {
             latent_splits,
             max_len,
             capability,
-            shared_default,
-            shared_optin,
+            max_shared,
             arch: variant.arch,
             weight_bytes,
             mixer_width,
@@ -629,7 +607,7 @@ impl CudaModel {
         };
         let note = inner.plan.note.as_ref().map(|n| format!(" ({n})")).unwrap_or_default();
         format!(
-            "CUDA {} (sm_{}{}, {} SMs), PTX compute_{} from {}, {} cache{}, {:.1} MiB on the GPU for weights{}, {} attention in the tile prefill",
+            "CUDA {} (sm_{}{}, {} SMs), PTX compute_{} from {}, {} cache{}, {:.1} MiB on the GPU for weights{}, prompts read on {} cores",
             inner.device_name,
             inner.capability.0,
             inner.capability.1,
@@ -640,7 +618,7 @@ impl CudaModel {
             note,
             inner.weight_bytes as f64 / 1048576.0,
             persisted,
-            if inner.plan.mma.is_some() { "tensor-core" } else { "CUDA-core" },
+            if inner.plan.tensor { "tensor" } else { "CUDA" },
         )
     }
 
@@ -655,8 +633,7 @@ impl CudaModel {
         self.inner.gpu.bind()
     }
 
-    pub fn forward(&self, session: &mut CudaSession, tokens: &[u32], all_logits: bool) -> Result<Forward> {
-        self.check_session(session)?;
+    fn check_tokens(&self, session: &CudaSession, tokens: &[u32]) -> Result<()> {
         if tokens.is_empty() {
             bail!("forward needs at least one token");
         }
@@ -667,11 +644,23 @@ impl CudaModel {
         if session.position + tokens.len() > self.inner.max_len {
             bail!("the session has no room for {} more tokens", tokens.len());
         }
+        Ok(())
+    }
+
+    pub fn forward(&self, session: &mut CudaSession, tokens: &[u32], all_logits: bool) -> Result<Forward> {
+        self.check_session(session)?;
+        self.check_tokens(session, tokens)?;
         if tokens.len() == 1 {
             session.step(tokens[0])
         } else {
             session.prefill(tokens, all_logits)
         }
+    }
+
+    pub fn read(&self, session: &mut CudaSession, tokens: &[u32], next: Option<u32>) -> Result<()> {
+        self.check_session(session)?;
+        self.check_tokens(session, tokens)?;
+        session.read(tokens, next)
     }
 
     pub fn configure_sampling(&self, session: &mut CudaSession, temperature: f32, top_k: usize, penalty: f32, penalized_ids: &[u32]) -> Result<()> {
@@ -755,7 +744,6 @@ impl Inner {
         name: &str,
         grid: [usize; 3],
         block: [usize; 3],
-        shared: usize,
         args: &[Arg],
         prefetch: bool,
         matrix: Option<&Matrix>,
@@ -783,7 +771,6 @@ impl Inner {
             name: name.to_string(),
             grid: grid.map(|v| v as u32),
             block: block.map(|v| v as u32),
-            shared: shared as u32,
             values,
             params,
             prefetch: slot,
@@ -817,12 +804,8 @@ impl Inner {
         for launch in launches {
             let static_shared = self.gpu.function_attribute(launch.function, driver::FUNC_STATIC_SHARED)? as usize;
             let max_threads = self.gpu.function_attribute(launch.function, driver::FUNC_MAX_THREADS)? as usize;
-            let mut limit = self.shared_default;
-            if launch.shared > 0 {
-                limit = limit.max(self.shared_optin);
-            }
             let threads = (launch.block[0] * launch.block[1] * launch.block[2]) as usize;
-            if static_shared + launch.shared as usize > limit || threads > max_threads {
+            if static_shared > self.max_shared || threads > max_threads {
                 return Ok(false);
             }
         }
@@ -832,6 +815,14 @@ impl Inner {
     fn blocks(&self, tiles: usize) -> usize {
         let per_block = tiles.div_ceil(self.max_blocks);
         tiles.div_ceil(per_block)
+    }
+
+    fn tile_splits(&self) -> usize {
+        if self.plan.sweep {
+            (self.sms / 4).clamp(4, 32)
+        } else {
+            LATENT_TILE_SPLITS
+        }
     }
 }
 
@@ -866,11 +857,9 @@ struct Buffers {
     xsum_tile: Buffer,
     scale_tile: Buffer,
     lat_values_tile: Buffer,
-    lat_halves_tile: Option<Buffer>,
-    lat_exps_tile: Option<Buffer>,
+    lat_queries_tile: Buffer,
     lat_partials_tile: Buffer,
     attn_out_tile: Buffer,
-    logits_tile: Buffer,
 }
 
 enum LayerState {
@@ -963,6 +952,11 @@ impl Spec {
     }
 }
 
+pub struct Snapshot {
+    position: usize,
+    storage: Buffer,
+}
+
 pub struct CudaSession {
     inner: Arc<Inner>,
     stream: StreamHandle,
@@ -975,7 +969,7 @@ pub struct CudaSession {
     decode: Vec<Launch>,
     greedy_tail: Vec<Launch>,
     tile: Option<Vec<Launch>>,
-    tile_head: Vec<Launch>,
+    tile_head: Option<(Buffer, Vec<Launch>)>,
     decode_graph: Option<GraphHandle>,
     greedy_graph: Option<GraphHandle>,
     tile_graph: Option<GraphHandle>,
@@ -1007,10 +1001,10 @@ impl CudaSession {
         let latent_dim = config.latent_dim;
         let rope_dim = shape.rope_dim;
         let query_stride = latent_dim + rope_dim;
-        let partial_floats = latent_dim + 2;
+        let partial_floats = latent_dim + plan::LATENT_LEAD;
         let f = |count: usize| gpu.alloc(4 * count.max(1));
         let partial_stride = heads * TILE_SPLITS * (head_dim + 2);
-        let mma = latent && inner.plan.mma.is_some();
+        let sweep = inner.plan.sweep;
         let b = Buffers {
             token: gpu.alloc(16)?,
             position: gpu.alloc(8)?,
@@ -1041,24 +1035,19 @@ impl CudaSession {
             q8_tile: gpu.alloc(TILE * max_chunks * CHUNK)?,
             xsum_tile: f(TILE * max_chunks)?,
             scale_tile: f(TILE)?,
-            lat_values_tile: f(if latent { TILE * heads * query_stride } else { 1 })?,
-            lat_halves_tile: if mma { Some(gpu.alloc(2 * TILE * heads * 2 * (latent_dim + rope_dim.div_ceil(16) * 16))?) } else { None },
-            lat_exps_tile: if mma { Some(f(TILE * heads * 2)?) } else { None },
-            lat_partials_tile: f(if latent { TILE * LATENT_TILE_SPLITS * heads * partial_floats } else { 1 })?,
+            lat_values_tile: f(if latent && !sweep { TILE * heads * query_stride } else { 1 })?,
+            lat_queries_tile: gpu.alloc(if sweep { TILE * heads * plan::sweep_record(latent_dim, rope_dim) } else { 4 })?,
+            lat_partials_tile: f(if latent { TILE * inner.tile_splits() * heads * partial_floats } else { 1 })?,
             attn_out_tile: f(TILE * hidden)?,
-            logits_tile: f(TILE * vocab)?,
         };
         let zeroed: [&Buffer; 31] = [
             &b.token, &b.position, &b.zero, &b.scratch, &b.residual, &b.mixer_in, &b.mixer_out, &b.kv, &b.ffn_mid,
             &b.q8, &b.q8sum, &b.q8scale, &b.logits, &b.lat_values, &b.lat_partials, &b.attn_out, &b.tile_tokens,
             &b.tile_valid, &b.tile_extra, &b.residual_tile, &b.mixer_in_tile, &b.mixer_out_tile, &b.kv_tile,
             &b.ffn_tile, &b.q8_tile, &b.xsum_tile, &b.scale_tile, &b.lat_values_tile, &b.lat_partials_tile,
-            &b.attn_out_tile, &b.logits_tile,
+            &b.attn_out_tile, &b.lat_queries_tile,
         ];
         for buffer in zeroed {
-            stream.zero(buffer.ptr, buffer.bytes)?;
-        }
-        for buffer in [&b.lat_halves_tile, &b.lat_exps_tile].into_iter().flatten() {
             stream.zero(buffer.ptr, buffer.bytes)?;
         }
         stream.fill32(b.partials.ptr, NEG_INF_BITS, b.partials.bytes / 4)?;
@@ -1193,7 +1182,7 @@ impl CudaSession {
             decode: Vec::new(),
             greedy_tail: Vec::new(),
             tile: None,
-            tile_head: Vec::new(),
+            tile_head: None,
             decode_graph: None,
             greedy_graph: None,
             tile_graph: None,
@@ -1322,11 +1311,12 @@ impl CudaSession {
             Arg::F(NORM_EPS),
         ];
         let full_name = if prequant { name.to_string() } else { format!("{name}{}", width_suffix(matrix.in_features)) };
-        inner.launch(&full_name, [inner.blocks(matrix.grid()), 1, 1], [THREADS, 1, 1], 0, &args, true, Some(matrix))
+        inner.launch(&full_name, [inner.blocks(matrix.grid()), 1, 1], [THREADS, 1, 1], &args, true, Some(matrix))
     }
 
-    fn quantize_tile(&self, name: &str, source: Ptr, width: usize, in_stride: usize, aux: Ptr, splits: usize) -> Result<Launch> {
+    fn quantize_tile(&self, mode: &str, source: Ptr, width: usize, in_stride: usize, aux: Ptr, splits: usize) -> Result<Launch> {
         let b = &self.b;
+        let layout = if self.inner.plan.tensor { "lane" } else { "tile" };
         let args = [
             Arg::P(source),
             Arg::I(in_stride as i64),
@@ -1338,10 +1328,10 @@ impl CudaSession {
             Arg::P(b.xsum_tile.ptr),
             Arg::P(b.scale_tile.ptr),
         ];
-        self.inner.launch(&format!("{name}{}", width_suffix(width)), [TILE, 1, 1], [THREADS, 1, 1], 0, &args, false, None)
+        self.inner.launch(&format!("quantize_{layout}_{mode}{}", width_suffix(width)), [TILE, 1, 1], [THREADS, 1, 1], &args, false, None)
     }
 
-    fn gemm_tile(&self, name: &str, matrix: &Matrix, output: Ptr, out_stride: usize) -> Result<Launch> {
+    fn gemm_tile(&self, epilogue: &str, matrix: &Matrix, output: Ptr, out_stride: usize) -> Result<Launch> {
         let b = &self.b;
         let args = [
             Arg::P(b.q8_tile.ptr),
@@ -1359,8 +1349,17 @@ impl CudaSession {
             Arg::I(out_stride as i64),
             Arg::I(TILE as i64),
         ];
-        let full_name = if matrix.wide() { format!("{name}_wide") } else { name.to_string() };
-        self.inner.launch(&full_name, [matrix.grid(), 1, 1], [THREADS, 1, 1], 0, &args, false, None)
+        if !self.inner.plan.tensor {
+            let name = format!("gemm_tile_{epilogue}{}", if matrix.wide() { "_wide" } else { "" });
+            return self.inner.launch(&name, [matrix.grid(), 1, 1], [THREADS, 1, 1], &args, false, None);
+        }
+        let (name, stacks, parts) = if matrix.in_features > WIDE_FEATURES && epilogue != "silu_pair" {
+            let share = MMA_ROWS * self.inner.sms;
+            (format!("gemm_mma_{epilogue}_wide"), ((matrix.rows + share / 2) / share).clamp(1, WIDE_STACKS), WIDE_PARTS)
+        } else {
+            (format!("gemm_mma_{epilogue}"), MMA_STACKS, 1)
+        };
+        self.inner.launch(&name, [matrix.rows.div_ceil(MMA_ROWS * stacks), 1, 1], [32 * stacks * parts, 1, 1], &args, false, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1371,7 +1370,8 @@ impl CudaSession {
         source: Ptr,
         source_stride: usize,
         rows: usize,
-        query: (Ptr, Ptr, Ptr),
+        values: Ptr,
+        sweep: Ptr,
         partials: Ptr,
         output: Ptr,
         splits: usize,
@@ -1385,12 +1385,10 @@ impl CudaSession {
         let uv = mats.uv.as_ref().ok_or_else(|| anyhow!("latent cache without uv"))?;
         let cache = self.cache_entry(slot);
         let position = self.b.position.ptr;
-        let (values, halves, exponents) = query;
         let prepare = inner.launch(
             "latent_prepare",
             [heads + 1, rows, 1],
             [LATENT_THREADS, 1, 1],
-            0,
             &[
                 Arg::P(source),
                 Arg::I(source_stride as i64),
@@ -1405,38 +1403,38 @@ impl CudaSession {
                 Arg::I((hidden + config.latent_dim) as i64),
                 Arg::F(inner.attention_scale),
                 Arg::P(values),
-                Arg::P(halves),
-                Arg::P(exponents),
+                Arg::P(sweep),
                 Arg::I(rows as i64),
                 Arg::P(valid),
             ],
             true,
             Some(uk),
         )?;
-        let tail = [Arg::P(position), Arg::P(cache), Arg::P(partials), Arg::I(splits as i64), Arg::I(rows as i64), Arg::P(valid)];
-        let attend = if halves == 0 {
-            let mut args = vec![Arg::P(values)];
-            args.extend(tail);
-            inner.launch("latent_attention", [splits * inner.plan.head_split, rows, 1], [LATENT_THREADS, 1, 1], 0, &args, true, None)?
+        let (name, queries, grid, threads) = if sweep == 0 {
+            ("latent_attention", values, [splits * inner.plan.head_split, rows, 1], LATENT_THREADS)
         } else {
-            let (one, _) = inner.plan.mma.ok_or_else(|| anyhow!("tensor-core attention without a split"))?;
-            let mut args = vec![Arg::P(values), Arg::P(halves), Arg::P(exponents)];
-            args.extend(tail);
-            inner.launch(
-                "latent_attention_mma",
-                [splits * one, rows, 1],
-                [inner.plan.mma_threads.0, 1, 1],
-                inner.plan.mma_shared.0,
-                &args,
-                true,
-                None,
-            )?
+            ("latent_attention_sweep", sweep, [heads * rows.div_ceil(SWEEP_ROWS), splits, 1], config.latent_dim / 64 * 32)
         };
+        let attend = inner.launch(
+            name,
+            grid,
+            [threads, 1, 1],
+            &[
+                Arg::P(queries),
+                Arg::P(position),
+                Arg::P(cache),
+                Arg::P(partials),
+                Arg::I(splits as i64),
+                Arg::I(rows as i64),
+                Arg::P(valid),
+            ],
+            true,
+            None,
+        )?;
         let merge = inner.launch(
             "latent_output",
             [heads, rows, 1],
             [LATENT_THREADS, 1, 1],
-            0,
             &[
                 Arg::P(partials),
                 Arg::I(splits as i64),
@@ -1450,11 +1448,30 @@ impl CudaSession {
                 Arg::I(hidden as i64),
                 Arg::I(rows as i64),
                 Arg::P(valid),
+                Arg::I(i64::from(sweep != 0)),
             ],
             true,
             Some(uv),
         )?;
         Ok(vec![prepare, attend, merge])
+    }
+
+    fn latent_tile(&self, mats: &MlaMats, slot: usize) -> Result<Vec<Launch>> {
+        let b = &self.b;
+        let (values, sweep) = if self.inner.plan.sweep { (0, b.lat_queries_tile.ptr) } else { (b.lat_values_tile.ptr, 0) };
+        self.latent_launches(
+            mats,
+            slot,
+            b.mixer_in_tile.ptr,
+            self.inner.mixer_width,
+            TILE,
+            values,
+            sweep,
+            b.lat_partials_tile.ptr,
+            b.attn_out_tile.ptr,
+            self.inner.tile_splits(),
+            b.tile_valid.ptr,
+        )
     }
 
     fn head(&self, source: Ptr) -> Result<Vec<Launch>> {
@@ -1466,7 +1483,6 @@ impl CudaSession {
                 &format!("quantize_norm{}", width_suffix(hidden)),
                 [1, 1, 1],
                 [THREADS, 1, 1],
-                0,
                 &[
                     Arg::P(source),
                     Arg::P(inner.final_norm),
@@ -1497,7 +1513,6 @@ impl CudaSession {
             "embed_token",
             [hidden.div_ceil(THREADS), 1, 1],
             [THREADS, 1, 1],
-            0,
             &[
                 Arg::P(b.token.ptr + 8),
                 Arg::P(inner.token.packed),
@@ -1518,7 +1533,6 @@ impl CudaSession {
                         "recurrent_step",
                         [heads, head_dim / m.dims, 1],
                         [config.state_dim * m.dims, 1, 1],
-                        0,
                         &[
                             Arg::P(b.mixer_in.ptr),
                             Arg::P(m.conv_weight),
@@ -1552,7 +1566,8 @@ impl CudaSession {
                             b.mixer_in.ptr,
                             inner.mixer_width,
                             1,
-                            (b.lat_values.ptr, 0, 0),
+                            b.lat_values.ptr,
+                            0,
                             b.lat_partials.ptr,
                             b.attn_out.ptr,
                             inner.latent_splits,
@@ -1566,7 +1581,6 @@ impl CudaSession {
                             "attention_step",
                             [heads, DEFAULT_SPLITS, 1],
                             [ATTENTION_THREADS, 1, 1],
-                            0,
                             &[
                                 Arg::P(b.mixer_in.ptr),
                                 Arg::P(b.kv.ptr),
@@ -1594,7 +1608,7 @@ impl CudaSession {
         }
         launches.extend(self.head(b.residual.ptr)?);
         inner.link_prefetch(&mut launches);
-        launches.push(inner.launch("advance_position", [1, 1, 1], [32, 1, 1], 0, &[Arg::P(b.position.ptr), Arg::P(b.zero.ptr)], false, None)?);
+        launches.push(inner.launch("advance_position", [1, 1, 1], [32, 1, 1], &[Arg::P(b.position.ptr), Arg::P(b.zero.ptr)], false, None)?);
         Ok(launches)
     }
 
@@ -1616,7 +1630,6 @@ impl CudaSession {
             "embed_tile",
             [hidden.div_ceil(THREADS), TILE, 1],
             [THREADS, 1, 1],
-            0,
             &[
                 Arg::P(b.tile_tokens.ptr),
                 Arg::P(token.packed),
@@ -1631,15 +1644,14 @@ impl CudaSession {
             None,
         )?];
         for (layer, state) in inner.layers.iter().zip(&self.states) {
-            list.push(self.quantize_tile("quantize_tile_norm", b.residual_tile.ptr, hidden, hidden, layer.mixer_norm, 1)?);
+            list.push(self.quantize_tile("norm", b.residual_tile.ptr, hidden, hidden, layer.mixer_norm, 1)?);
             match (&layer.mixer, state) {
                 (MixerMats::Mamba(m), LayerState::Mamba { ssm, prev, conv }) => {
-                    list.push(self.gemm_tile("gemm_tile_store", &m.entry, b.mixer_in_tile.ptr, mixer_width)?);
+                    list.push(self.gemm_tile("store", &m.entry, b.mixer_in_tile.ptr, mixer_width)?);
                     list.push(inner.launch(
                         "recurrent_tile",
                         [heads, 1, 1],
                         [config.state_dim * head_dim, 1, 1],
-                        0,
                         &[
                             Arg::P(b.mixer_in_tile.ptr),
                             Arg::I(mixer_width as i64),
@@ -1664,48 +1676,31 @@ impl CudaSession {
                         false,
                         None,
                     )?);
-                    list.push(self.quantize_tile("quantize_tile_plain", b.mixer_out_tile.ptr, hidden, hidden, 0, 1)?);
-                    list.push(self.gemm_tile("gemm_tile_residual", &m.out, b.residual_tile.ptr, hidden)?);
+                    list.push(self.quantize_tile("plain", b.mixer_out_tile.ptr, hidden, hidden, 0, 1)?);
+                    list.push(self.gemm_tile("residual", &m.out, b.residual_tile.ptr, hidden)?);
                 }
                 (MixerMats::Mla(m), LayerState::Attention { slot, .. }) => {
-                    list.push(self.gemm_tile("gemm_tile_store", &m.entry, b.mixer_in_tile.ptr, mixer_width)?);
+                    list.push(self.gemm_tile("store", &m.entry, b.mixer_in_tile.ptr, mixer_width)?);
                     if latent {
-                        let query = (
-                            b.lat_values_tile.ptr,
-                            b.lat_halves_tile.as_ref().map(|x| x.ptr).unwrap_or(0),
-                            b.lat_exps_tile.as_ref().map(|x| x.ptr).unwrap_or(0),
-                        );
-                        list.extend(self.latent_launches(
-                            m,
-                            *slot,
-                            b.mixer_in_tile.ptr,
-                            mixer_width,
-                            TILE,
-                            query,
-                            b.lat_partials_tile.ptr,
-                            b.attn_out_tile.ptr,
-                            LATENT_TILE_SPLITS,
-                            b.tile_valid.ptr,
-                        )?);
-                        list.push(self.quantize_tile("quantize_tile_plain", b.attn_out_tile.ptr, hidden, hidden, 0, 1)?);
-                        list.push(self.gemm_tile("gemm_tile_residual", &m.out, b.residual_tile.ptr, hidden)?);
+                        list.extend(self.latent_tile(m, *slot)?);
+                        list.push(self.quantize_tile("plain", b.attn_out_tile.ptr, hidden, hidden, 0, 1)?);
+                        list.push(self.gemm_tile("residual", &m.out, b.residual_tile.ptr, hidden)?);
                     } else {
                         let up = m.up.as_ref().ok_or_else(|| anyhow!("full cache without the up projection"))?;
                         list.push(self.quantize_tile(
-                            "quantize_tile_plain",
+                            "plain",
                             b.mixer_in_tile.ptr + 4 * hidden as u64,
                             config.latent_dim,
                             mixer_width,
                             0,
                             1,
                         )?);
-                        list.push(self.gemm_tile("gemm_tile_store", up, b.kv_tile.ptr, kv_width)?);
+                        list.push(self.gemm_tile("store", up, b.kv_tile.ptr, kv_width)?);
                         let cache = self.cache_entry(*slot);
                         list.push(inner.launch(
                             "kv_write_tile",
                             [heads, TILE, 1],
                             [ATTENTION_THREADS, 1, 1],
-                            0,
                             &[
                                 Arg::P(b.mixer_in_tile.ptr),
                                 Arg::I(mixer_width as i64),
@@ -1728,7 +1723,6 @@ impl CudaSession {
                             "attention_tile",
                             [heads, TILE_SPLITS, TILE],
                             [ATTENTION_THREADS, 1, 1],
-                            0,
                             &[
                                 Arg::P(b.mixer_in_tile.ptr),
                                 Arg::I(mixer_width as i64),
@@ -1745,16 +1739,16 @@ impl CudaSession {
                             false,
                             None,
                         )?);
-                        list.push(self.quantize_tile("quantize_tile_attn", b.partials_tile.ptr, hidden, partial_stride, 0, TILE_SPLITS)?);
-                        list.push(self.gemm_tile("gemm_tile_residual", &m.out, b.residual_tile.ptr, hidden)?);
+                        list.push(self.quantize_tile("attn", b.partials_tile.ptr, hidden, partial_stride, 0, TILE_SPLITS)?);
+                        list.push(self.gemm_tile("residual", &m.out, b.residual_tile.ptr, hidden)?);
                     }
                 }
                 _ => bail!("layer state does not match its mixer"),
             }
-            list.push(self.quantize_tile("quantize_tile_norm", b.residual_tile.ptr, hidden, hidden, layer.ffn_norm, 1)?);
-            list.push(self.gemm_tile("gemm_tile_silu_pair", &layer.gate_up, b.ffn_tile.ptr, dense)?);
-            list.push(self.quantize_tile("quantize_tile_plain", b.ffn_tile.ptr, dense, dense, 0, 1)?);
-            list.push(self.gemm_tile("gemm_tile_residual", &layer.down, b.residual_tile.ptr, hidden)?);
+            list.push(self.quantize_tile("norm", b.residual_tile.ptr, hidden, hidden, layer.ffn_norm, 1)?);
+            list.push(self.gemm_tile("silu_pair", &layer.gate_up, b.ffn_tile.ptr, dense)?);
+            list.push(self.quantize_tile("plain", b.ffn_tile.ptr, dense, dense, 0, 1)?);
+            list.push(self.gemm_tile("residual", &layer.down, b.residual_tile.ptr, hidden)?);
         }
         if let (Some(spec), Some(d)) = (&self.spec, &inner.draft) {
             let residual = spec.draft_residual_tile.ptr;
@@ -1762,50 +1756,32 @@ impl CudaSession {
                 "draft_combine",
                 [TILE, 1, 1],
                 [THREADS, 1, 1],
-                0,
                 &self.combine_args(b.residual_tile.ptr, spec.tile_next.ptr, spec.combine_tile.ptr, TILE, b.tile_valid.ptr),
                 false,
                 None,
             )?);
-            list.push(self.quantize_tile("quantize_tile_plain", spec.combine_tile.ptr, 2 * hidden, 2 * hidden, 0, 1)?);
-            list.push(self.gemm_tile("gemm_tile_store", &d.combine, residual, hidden)?);
-            list.push(self.quantize_tile("quantize_tile_norm", residual, hidden, hidden, d.mixer_norm, 1)?);
-            list.push(self.gemm_tile("gemm_tile_store", &d.mla.entry, b.mixer_in_tile.ptr, mixer_width)?);
-            let query = (
-                b.lat_values_tile.ptr,
-                b.lat_halves_tile.as_ref().map(|x| x.ptr).unwrap_or(0),
-                b.lat_exps_tile.as_ref().map(|x| x.ptr).unwrap_or(0),
-            );
-            list.extend(self.latent_launches(
-                &d.mla,
-                spec.slot,
-                b.mixer_in_tile.ptr,
-                mixer_width,
-                TILE,
-                query,
-                b.lat_partials_tile.ptr,
-                b.attn_out_tile.ptr,
-                LATENT_TILE_SPLITS,
-                b.tile_valid.ptr,
-            )?);
-            list.push(self.quantize_tile("quantize_tile_plain", b.attn_out_tile.ptr, hidden, hidden, 0, 1)?);
-            list.push(self.gemm_tile("gemm_tile_residual", &d.mla.out, residual, hidden)?);
-            list.push(self.quantize_tile("quantize_tile_norm", residual, hidden, hidden, d.ffn_norm, 1)?);
-            list.push(self.gemm_tile("gemm_tile_silu_pair", &d.gate_up, b.ffn_tile.ptr, dense)?);
-            list.push(self.quantize_tile("quantize_tile_plain", b.ffn_tile.ptr, dense, dense, 0, 1)?);
-            list.push(self.gemm_tile("gemm_tile_residual", &d.down, residual, hidden)?);
+            list.push(self.quantize_tile("plain", spec.combine_tile.ptr, 2 * hidden, 2 * hidden, 0, 1)?);
+            list.push(self.gemm_tile("store", &d.combine, residual, hidden)?);
+            list.push(self.quantize_tile("norm", residual, hidden, hidden, d.mixer_norm, 1)?);
+            list.push(self.gemm_tile("store", &d.mla.entry, b.mixer_in_tile.ptr, mixer_width)?);
+            list.extend(self.latent_tile(&d.mla, spec.slot)?);
+            list.push(self.quantize_tile("plain", b.attn_out_tile.ptr, hidden, hidden, 0, 1)?);
+            list.push(self.gemm_tile("residual", &d.mla.out, residual, hidden)?);
+            list.push(self.quantize_tile("norm", residual, hidden, hidden, d.ffn_norm, 1)?);
+            list.push(self.gemm_tile("silu_pair", &d.gate_up, b.ffn_tile.ptr, dense)?);
+            list.push(self.quantize_tile("plain", b.ffn_tile.ptr, dense, dense, 0, 1)?);
+            list.push(self.gemm_tile("residual", &d.down, residual, hidden)?);
         }
         list.push(inner.launch(
             "gather_token",
             [hidden.div_ceil(THREADS), 1, 1],
             [THREADS, 1, 1],
-            0,
             &[Arg::P(b.residual_tile.ptr), Arg::P(b.residual.ptr), Arg::I(hidden as i64), Arg::P(b.tile_valid.ptr)],
             false,
             None,
         )?);
         list.extend(self.head(b.residual.ptr)?);
-        list.push(inner.launch("advance_position", [1, 1, 1], [32, 1, 1], 0, &[Arg::P(b.position.ptr), Arg::P(b.tile_extra.ptr)], false, None)?);
+        list.push(inner.launch("advance_position", [1, 1, 1], [32, 1, 1], &[Arg::P(b.position.ptr), Arg::P(b.tile_extra.ptr)], false, None)?);
         Ok(list)
     }
 
@@ -1858,7 +1834,7 @@ impl CudaSession {
             Arg::I(out_stride as i64),
         ];
         let full_name = if prequant { name.to_string() } else { format!("{name}{}", width_suffix(matrix.in_features)) };
-        inner.launch(&full_name, [inner.blocks(matrix.grid()), 1, 1], [THREADS, 1, 1], 0, &args, true, Some(matrix))
+        inner.launch(&full_name, [inner.blocks(matrix.grid()), 1, 1], [THREADS, 1, 1], &args, true, Some(matrix))
     }
 
     fn quantize_pair(&self, name: &str, source: Ptr, width: usize, in_stride: usize) -> Result<Launch> {
@@ -1867,7 +1843,6 @@ impl CudaSession {
             name,
             [2, 1, 1],
             [QUANT_PAIR_THREADS, 1, 1],
-            0,
             &[
                 Arg::P(source),
                 Arg::I(in_stride as i64),
@@ -1890,7 +1865,6 @@ impl CudaSession {
             &format!("quantize_tile_norm{}", width_suffix(width)),
             [2, 1, 1],
             [THREADS, 1, 1],
-            0,
             &[
                 Arg::P(source),
                 Arg::I(in_stride as i64),
@@ -1950,7 +1924,6 @@ impl CudaSession {
                     "recurrent_pair",
                     [config.num_heads, inner.shape.head_dim / m.dims, 1],
                     [config.state_dim * m.dims, 1, 1],
-                    0,
                     &[
                         Arg::P(spec.mixer_in_pair.ptr),
                         Arg::I(width as i64),
@@ -1987,7 +1960,8 @@ impl CudaSession {
                     spec.mixer_in_pair.ptr,
                     width,
                     2,
-                    (spec.lat_values_pair.ptr, 0, 0),
+                    spec.lat_values_pair.ptr,
+                    0,
                     spec.lat_partials_pair.ptr,
                     spec.attn_out_pair.ptr,
                     inner.latent_splits,
@@ -2013,7 +1987,6 @@ impl CudaSession {
                 "logit_bounds",
                 [vocab.div_ceil(BOUND_GROUP), 1, 1],
                 [BOUND_GROUP, 1, 1],
-                0,
                 &[
                     Arg::P(logits),
                     Arg::P(smp.temperature.ptr),
@@ -2031,7 +2004,6 @@ impl CudaSession {
                 "sample_token",
                 [1, 1, 1],
                 [SAMPLE_THREADS, 1, 1],
-                0,
                 &[
                     Arg::P(logits),
                     Arg::P(smp.bounds.ptr),
@@ -2064,7 +2036,6 @@ impl CudaSession {
             "draft_combine",
             [2, 1, 1],
             [THREADS, 1, 1],
-            0,
             &self.combine_args(spec.residual_pair.ptr, spec.draft_tokens.ptr, spec.combine_pair.ptr, 2, 0),
             false,
             None,
@@ -2077,7 +2048,6 @@ impl CudaSession {
             &format!("quantize_norm_select{}", width_suffix(hidden)),
             [1, 1, 1],
             [THREADS, 1, 1],
-            0,
             &[
                 Arg::P(spec.draft_residual_pair.ptr),
                 Arg::I(hidden as i64),
@@ -2109,7 +2079,6 @@ impl CudaSession {
             "embed_tile",
             [hidden.div_ceil(THREADS), 2, 1],
             [THREADS, 1, 1],
-            0,
             &[
                 Arg::P(spec.pair_tokens.ptr),
                 Arg::P(token.packed),
@@ -2139,7 +2108,6 @@ impl CudaSession {
             &format!("quantize_tile_norm{}", width_suffix(hidden)),
             [2, 1, 1],
             [THREADS, 1, 1],
-            0,
             &[
                 Arg::P(spec.residual_pair.ptr),
                 Arg::I(hidden as i64),
@@ -2160,7 +2128,6 @@ impl CudaSession {
             "verify_greedy",
             [1, 1, 1],
             [SAMPLE_THREADS, 1, 1],
-            0,
             &[
                 Arg::P(spec.logits_pair.ptr),
                 Arg::I(vocab_stride as i64),
@@ -2184,7 +2151,6 @@ impl CudaSession {
             "draft_greedy",
             [1, 1, 1],
             [SAMPLE_THREADS, 1, 1],
-            0,
             &[
                 Arg::P(spec.draft_logits.ptr),
                 Arg::I(vocab as i64),
@@ -2217,7 +2183,6 @@ impl CudaSession {
                 "verify_sampled",
                 [1, 1, 1],
                 [VERIFY_THREADS, 1, 1],
-                0,
                 &[
                     Arg::P(spec.target_list.ptr),
                     Arg::P(spec.draft_list.ptr),
@@ -2238,7 +2203,6 @@ impl CudaSession {
                 "advance_position",
                 [1, 1, 1],
                 [32, 1, 1],
-                0,
                 &[Arg::P(self.b.position.ptr), Arg::P(spec.accepted.ptr)],
                 false,
                 None,
@@ -2289,7 +2253,6 @@ impl CudaSession {
             "draft_greedy",
             [1, 1, 1],
             [SAMPLE_THREADS, 1, 1],
-            0,
             &[
                 Arg::P(b.logits.ptr),
                 Arg::I(config.vocab_size as i64),
@@ -2326,14 +2289,9 @@ impl CudaSession {
                 tile = Some(list);
             }
         }
-        let tile_head = vec![
-            self.quantize_tile("quantize_tile_norm", b.residual_tile.ptr, config.hidden_dim, config.hidden_dim, inner.final_norm, 1)?,
-            self.gemm_tile("gemm_tile_store", &inner.token, b.logits_tile.ptr, config.vocab_size)?,
-        ];
         self.decode = decode;
         self.greedy_tail = greedy_tail;
         self.tile = tile;
-        self.tile_head = tile_head;
         Ok(())
     }
 
@@ -2419,6 +2377,59 @@ impl CudaSession {
         Ok(Forward { hidden: host_norm(&residual, &self.inner.final_norm_host), logits: vec![logits] })
     }
 
+    fn logits_head(&mut self) -> Result<Ptr> {
+        if self.tile_head.is_none() {
+            let (hidden, vocab) = (self.inner.config.hidden_dim, self.inner.config.vocab_size);
+            let logits = self.inner.gpu.alloc(4 * TILE * vocab)?;
+            let launches = vec![
+                self.quantize_tile("norm", self.b.residual_tile.ptr, hidden, hidden, self.inner.final_norm, 1)?,
+                self.gemm_tile("store", &self.inner.token, logits.ptr, vocab)?,
+            ];
+            self.tile_head = Some((logits, launches));
+        }
+        Ok(self.tile_head.as_ref().map(|(logits, _)| logits.ptr).unwrap_or(0))
+    }
+
+    fn run_tile(&mut self, tokens: &[u32], next: Option<u32>) -> Result<usize> {
+        let count = tokens.len().min(TILE);
+        let mut staged = [0i64; TILE + 2];
+        for (slot, token) in tokens.iter().take(TILE).enumerate() {
+            staged[slot] = *token as i64;
+        }
+        staged[TILE] = count as i64;
+        staged[TILE + 1] = count as i64 - 1;
+        self.stream.upload(self.b.tile_tokens.ptr, &staged[..TILE])?;
+        self.stream.upload(self.b.tile_valid.ptr, &staged[TILE..TILE + 1])?;
+        self.stream.upload(self.b.tile_extra.ptr, &staged[TILE + 1..])?;
+        if let Some(spec) = &self.spec {
+            let mut following = [0i64; TILE];
+            for (slot, token) in tokens[1..].iter().copied().chain(next).take(TILE).enumerate() {
+                following[slot] = token as i64;
+            }
+            self.stream.upload(spec.tile_next.ptr, &following)?;
+        }
+        self.launch_tile()?;
+        self.position += count;
+        Ok(count)
+    }
+
+    fn read(&mut self, tokens: &[u32], next: Option<u32>) -> Result<()> {
+        if self.tile.is_none() {
+            for token in tokens {
+                self.step(*token)?;
+            }
+            return Ok(());
+        }
+        self.settle()?;
+        self.token = None;
+        self.ensure_positions((self.position + tokens.len() + 1).min(self.inner.max_len))?;
+        self.sync_position()?;
+        for offset in (0..tokens.len()).step_by(TILE) {
+            self.run_tile(&tokens[offset..], next)?;
+        }
+        self.stream.sync()
+    }
+
     fn prefill(&mut self, tokens: &[u32], all_logits: bool) -> Result<Forward> {
         self.settle()?;
         self.token = None;
@@ -2443,37 +2454,19 @@ impl CudaSession {
             self.hidden_all = Some(self.inner.gpu.alloc(needed.next_power_of_two())?);
         }
         let hidden_all = self.hidden_all.as_ref().map(|buffer| buffer.ptr).unwrap_or(0);
+        let head = if all_logits { Some(self.logits_head()?) } else { None };
         self.sync_position()?;
         let mut all = if all_logits { vec![0.0f32; tokens.len() * vocab] } else { Vec::new() };
-        let mut staged = [0i64; TILE + 2];
-        for (chunk_index, chunk) in tokens.chunks(TILE).enumerate() {
-            let count = chunk.len();
-            staged.fill(0);
-            for (slot, token) in chunk.iter().enumerate() {
-                staged[slot] = *token as i64;
-            }
-            staged[TILE] = count as i64;
-            staged[TILE + 1] = count as i64 - 1;
-            self.stream.upload(self.b.tile_tokens.ptr, &staged[..TILE])?;
-            self.stream.upload(self.b.tile_valid.ptr, &staged[TILE..TILE + 1])?;
-            self.stream.upload(self.b.tile_extra.ptr, &staged[TILE + 1..])?;
-            if let Some(spec) = &self.spec {
-                let mut next = [0i64; TILE];
-                let start = chunk_index * TILE;
-                for (slot, token) in tokens.iter().skip(start + 1).take(TILE).enumerate() {
-                    next[slot] = *token as i64;
-                }
-                self.stream.upload(spec.tile_next.ptr, &next)?;
-            }
-            self.launch_tile()?;
-            let offset = chunk_index * TILE;
+        for offset in (0..tokens.len()).step_by(TILE) {
+            let count = self.run_tile(&tokens[offset..], None)?;
             self.stream.copy(hidden_all + (4 * offset * hidden) as u64, self.b.residual_tile.ptr, 4 * count * hidden)?;
-            if all_logits {
-                self.run_list(&self.tile_head)?;
-                self.stream.download(self.b.logits_tile.ptr, &mut all[offset * vocab..(offset + count) * vocab])?;
+            if let Some(logits) = head {
+                if let Some((_, launches)) = &self.tile_head {
+                    self.run_list(launches)?;
+                }
+                self.stream.download(logits, &mut all[offset * vocab..(offset + count) * vocab])?;
                 self.stream.sync()?;
             }
-            self.position += count;
         }
         let mut residual = vec![0.0f32; tokens.len() * hidden];
         self.stream.download(hidden_all, &mut residual)?;
@@ -2950,6 +2943,45 @@ impl CudaSession {
         }
         self.token = None;
         self.position = 0;
+        self.stream.sync()
+    }
+
+    fn lasting(&self) -> Vec<&Buffer> {
+        let mut buffers = vec![&self.b.logits, &self.b.residual];
+        for state in &self.states {
+            if let LayerState::Mamba { ssm, prev, conv } = state {
+                buffers.extend([ssm, prev, conv]);
+            }
+        }
+        buffers
+    }
+
+    pub fn snapshot(&mut self) -> Result<Snapshot> {
+        self.inner.gpu.bind()?;
+        self.settle()?;
+        let buffers = self.lasting();
+        let storage = self.inner.gpu.alloc(buffers.iter().map(|buffer| buffer.bytes).sum())?;
+        let mut offset = 0;
+        for buffer in buffers {
+            self.stream.copy(storage.ptr + offset as u64, buffer.ptr, buffer.bytes)?;
+            offset += buffer.bytes;
+        }
+        self.stream.sync()?;
+        Ok(Snapshot { position: self.position, storage })
+    }
+
+    pub fn restore(&mut self, snapshot: &Snapshot) -> Result<()> {
+        self.inner.gpu.bind()?;
+        let mut offset = 0;
+        for buffer in self.lasting() {
+            self.stream.copy(buffer.ptr, snapshot.storage.ptr + offset as u64, buffer.bytes)?;
+            offset += buffer.bytes;
+        }
+        if let Some(spec) = self.spec.as_mut() {
+            spec.live = None;
+        }
+        self.token = None;
+        self.position = snapshot.position;
         self.stream.sync()
     }
 

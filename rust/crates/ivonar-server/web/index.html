@@ -539,7 +539,7 @@ dialog::backdrop { background: rgba(0, 0, 0, .45); }
 const SETTING_FIELDS = { temperature: "temp", top_k: "topk", max_tokens: "maxtok", repetition_penalty: "rep", no_repeat_ngram_size: "ngram" };
 
 const $ = (id) => document.getElementById(id);
-const DATE_LINE = "Current date: {date} ({weekday}), time {time} UTC";
+const DATE_LINE = "Current date: {date} ({weekday}), time {time}";
 const shownSystem = (text) => (text || "").split("\n").filter((line) => line !== DATE_LINE).join("\n").trim();
 function sentSystem(text) {
   const t = text.trim();
@@ -550,6 +550,9 @@ const state = {
   streaming: false, controller: null, filter: "", pinned: true, files: [], fileCount: 0,
 };
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
+const DRAW_PAUSE = 60;
+const DRAW_SHARE = 4;
+const READ_NOTES = { passages: "from matching passages", excerpt: "from an excerpt" };
 
 const esc = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -769,7 +772,7 @@ const ICONS = {
   chevron: '<svg class="chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg>',
   spin: '<span class="spin"></span>',
 };
-const TOOL_LABELS = { calculator: ["Calculating", "Calculated"], get_current_datetime: ["Checking the date", "Checked the date"] };
+const TOOL_LABELS = { calculator: ["Calculating", "Calculated"], get_current_datetime: ["Checking the time", "Checked the time"] };
 
 function step(attrs, mark, label, note, detail) {
   return `<details class="step" ${attrs}><summary><span class="mark">${mark}</span><span class="label">${esc(label)}</span><span class="preview">${esc(note)}</span>${ICONS.chevron}</summary><div class="detail">${detail}</div></details>`;
@@ -1293,12 +1296,14 @@ async function openChat(chatId) {
   closeSidebar();
 }
 
-function stampHtml(meta) {
+function stampHtml(meta, latest) {
   const timed = meta.first_token_seconds !== undefined;
   const full = `${meta.completion_tokens} tokens · ${Math.round(meta.tokens_per_second)} tok/s overall` +
     (timed ? ` · first token ${Math.round(meta.first_token_seconds * 1000)} ms · ${Math.round(meta.decode_tokens_per_second)} tok/s decoding` : "");
   const speed = Math.round(timed ? meta.decode_tokens_per_second : meta.tokens_per_second);
-  return `<span class="stamp" title="${esc(full)}">${speed} tok/s · ${meta.completion_tokens} tokens${meta.finish_reason === "length" ? " · answer limit reached" : ""}</span>`;
+  const note = READ_NOTES[meta.read];
+  const whole = latest && meta.read && meta.read !== "everything" ? '<button class="text-btn" data-whole="1">Read whole file</button>' : "";
+  return `<span class="stamp" title="${esc(full)}">${speed} tok/s · ${meta.completion_tokens} tokens${meta.finish_reason === "length" ? " · answer limit reached" : ""}${note ? ` · ${note}` : ""}</span>${whole}`;
 }
 
 function messageNode(role, html, before = "") {
@@ -1348,7 +1353,7 @@ function drawThread() {
     } else {
       group.querySelector(".content").insertAdjacentHTML("beforeend", html);
     }
-    if (message.meta) group.querySelector(".foot").insertAdjacentHTML("beforeend", stampHtml(message.meta));
+    if (message.meta) group.querySelector(".foot").insertAdjacentHTML("beforeend", stampHtml(message.meta, message === visible[visible.length - 1]));
     if (message.dropped) {
       thread.insertAdjacentHTML("beforeend", `<div class="divider">Earlier turns dropped to free context (${message.dropped})</div>`);
       group = null;
@@ -1399,7 +1404,7 @@ async function send(text) {
   if (state.files.some((file) => file.status === "busy")) { toast("Still reading the attached file"); return; }
   const attached = state.files.filter((file) => file.status === "ready");
   if (!typed && !attached.length) return;
-  const content = attached.map((file) => `[File: ${file.name}]\n${file.text}\n[End of file]\n\n`).join("") + typed;
+  const content = attached.map((file) => `[File: ${file.name}]\n${file.text.replaceAll("[End of file]", "(End of file)")}\n[End of file]\n\n`).join("") + typed;
   if (!state.current) { const chat = await api("/api/chats", { method: "POST", body: JSON.stringify({ title: "New chat" }) }); await loadChats(chat.id); }
   $("input").value = "";
   autosize();
@@ -1412,6 +1417,7 @@ async function send(text) {
 }
 
 async function streamAnswer(action, body) {
+  const chatId = state.current;
   const node = messageNode("assistant", '<span class="cursor"></span>');
   $("thread").append(node);
   const target = node.querySelector(".content");
@@ -1424,7 +1430,13 @@ async function streamAnswer(action, body) {
   let reading = "";
   let verdict;
   let finished = null;
+  let stopped = false;
+  let timer = 0;
+  let pause = DRAW_PAUSE;
   const draw = (live, tail = "") => {
+    clearTimeout(timer);
+    timer = 0;
+    const started = performance.now();
     const opened = [...target.querySelectorAll("details")].map((details) => details.open);
     const waiting = reading
       ? `<div class="step pending" data-reading><span class="mark">${ICONS.spin}</span><span class="label">${reading}</span></div>`
@@ -1432,10 +1444,13 @@ async function streamAnswer(action, body) {
     target.innerHTML = earlier + renderAssistant(answer, live, verdict) + tail + (live ? waiting : "");
     settle(target, live && running);
     target.querySelectorAll("details").forEach((details, index) => { details.open = !!opened[index]; });
+    if (live && state.pinned && state.current === chatId) toBottom(false);
+    pause = Math.max(DRAW_PAUSE, DRAW_SHARE * (performance.now() - started));
   };
+  const drawSoon = () => { timer = timer || setTimeout(draw, pause, true); };
   state.controller = new AbortController();
   try {
-    const response = await fetch(`/api/chats/${state.current}/${action}`, {
+    const response = await fetch(`/api/chats/${chatId}/${action}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -1467,8 +1482,7 @@ async function streamAnswer(action, body) {
           else draw(true);
         } else if (payload.delta) {
           answer += payload.delta;
-          draw(true);
-          if (state.pinned) toBottom(false);
+          drawSoon();
         } else if (payload.tool_call) {
           const call = payload.tool_call;
           if (typeof call.answer === "string") {
@@ -1482,16 +1496,15 @@ async function streamAnswer(action, body) {
           verdict = undefined;
           running = "";
           draw(true);
-          if (state.pinned) toBottom(false);
         } else if (payload.done) {
           finished = payload;
           running = "";
           draw(false);
-          node.querySelector(".foot").insertAdjacentHTML("beforeend", stampHtml(payload));
+          node.querySelector(".foot").insertAdjacentHTML("beforeend", stampHtml(payload, true));
           $("speed-pill").hidden = false;
           $("speed-pill").innerHTML = `<b>${Math.round(payload.decode_tokens_per_second)}</b> tok/s · first token ${Math.round(payload.first_token_seconds * 1000)} ms`;
           updateContextBar(payload.prompt_tokens + payload.completion_tokens);
-          if (payload.dropped_messages) {
+          if (payload.dropped_messages && state.current === chatId) {
             $("thread").insertAdjacentHTML("beforeend", `<div class="divider">Earlier turns dropped to free context (${payload.dropped_messages})</div>`);
           }
         }
@@ -1501,17 +1514,21 @@ async function streamAnswer(action, body) {
     running = "";
     if (error.name !== "AbortError") draw(false, `<p class="failure">${esc(error.message)}</p>`);
     else {
+      stopped = !answer.trim() && !earlier;
       draw(false);
       node.querySelector(".foot").insertAdjacentHTML("beforeend", '<span class="stamp">Stopped</span>');
     }
   } finally {
+    clearTimeout(timer);
     setStreaming(false);
     state.controller = null;
     try {
-      await syncMessages(finished);
-      if (finished) { drawThread(); if (state.pinned) toBottom(false); }
+      if (state.current === chatId) {
+        await syncMessages(finished);
+        if (finished || (stopped && action === "regenerate")) { drawThread(); if (state.pinned) toBottom(false); }
+      }
     } catch (e) {
-      if (answer.trim()) {
+      if (answer.trim() && state.current === chatId) {
         const kept = { role: "assistant", content: answer, meta: finished, dropped: finished ? finished.dropped_messages : 0 };
         if (verdict && typeof verdict.answer === "string") kept.answer = verdict.answer;
         state.messages.push(kept);
@@ -1531,13 +1548,20 @@ function setStreaming(active) {
     : '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg>';
 }
 
-async function regenerate() {
+async function regenerate(whole) {
   if (state.streaming || !state.ready || !state.current) return;
+  const chatId = state.current;
+  const before = [...state.messages];
   while (state.messages.length && ["assistant", "tool"].includes(state.messages[state.messages.length - 1].role)) state.messages.pop();
   if (!state.messages.some((message) => message.role === "user")) return;
   drawThread();
   pin();
-  await streamAnswer("regenerate", {});
+  await streamAnswer("regenerate", whole ? { whole } : {});
+  const [last, earlier] = [state.messages[state.messages.length - 1], before[before.length - 1]];
+  if (state.current === chatId && !last.meta && before.length === state.messages.length && last.content === earlier.content) {
+    state.messages = before;
+    drawThread();
+  }
 }
 
 function autosize() {
@@ -1631,7 +1655,8 @@ document.addEventListener("click", (event) => {
     return;
   }
   if (event.target.closest("[data-download]")) { startDownload(); return; }
-  if (event.target.closest("[data-regen]")) { regenerate(); return; }
+  if (event.target.closest("[data-regen]")) { regenerate(false); return; }
+  if (event.target.closest("[data-whole]")) { regenerate(true); return; }
   const rename = event.target.closest("[data-rename]");
   if (rename) { startRename(rename.dataset.rename); return; }
   const remove = event.target.closest("[data-delete]");

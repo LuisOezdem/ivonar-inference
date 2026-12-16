@@ -1,6 +1,7 @@
 use crate::backend::{Model, Session};
 use crate::generate::{CallBan, NgramBlocker, Rng, Sampler, SpanGuard, MAX_REDRAWS, TOOL_CLOSE};
 use anyhow::{bail, Result};
+use ivonar_cuda::{CudaModel, CudaSession, Snapshot};
 use ivonar_model::tokenizer::Tokenizer;
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::Ordering;
@@ -13,6 +14,10 @@ pub static DRAFT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 pub const DRAFT_BACKLOG: usize = 256;
 pub const READING_MIN: usize = 512;
 pub const READING_PAUSE: Duration = Duration::from_millis(500);
+pub const BASE_MIN: usize = 16;
+pub const GPU_SLICE: usize = 256;
+pub const GPU_TILE: usize = 64;
+pub const GPU_MARKS: usize = 4;
 
 #[derive(Clone, Copy)]
 pub enum StreamEvent<'a> {
@@ -63,6 +68,77 @@ impl DraftSync {
             (Some(position), Some(seen)) => !self.last.is_empty() && seen + self.tokens.len() + 1 == position,
             _ => false,
         }
+    }
+}
+
+struct GpuMark {
+    ids: Vec<u32>,
+    snapshot: Snapshot,
+}
+
+pub struct GpuCache {
+    session: CudaSession,
+    marks: Vec<GpuMark>,
+}
+
+impl GpuCache {
+    pub fn forget(&mut self) {
+        self.marks.clear();
+    }
+
+    fn new(model: &CudaModel) -> Result<Self> {
+        Ok(Self { session: model.session()?, marks: Vec::new() })
+    }
+
+    fn mark(&mut self, ids: &[u32]) {
+        if ids.is_empty() || self.marks.last().is_some_and(|mark| mark.ids.len() == ids.len()) {
+            return;
+        }
+        if let Ok(snapshot) = self.session.snapshot() {
+            if self.marks.len() == GPU_MARKS {
+                self.marks.remove(1);
+            }
+            self.marks.push(GpuMark { ids: ids.to_vec(), snapshot });
+        }
+    }
+
+    fn rewind(&mut self, tokens: &[u32]) -> Result<usize> {
+        self.marks.retain(|mark| tokens.starts_with(&mark.ids));
+        match self.marks.last() {
+            Some(mark) => {
+                self.session.restore(&mark.snapshot)?;
+                Ok(mark.ids.len())
+            }
+            None => {
+                self.session.reset()?;
+                Ok(0)
+            }
+        }
+    }
+
+    fn read(&mut self, model: &CudaModel, tokens: &[u32], base_len: usize, on_event: &mut dyn FnMut(StreamEvent) -> bool) -> Result<bool> {
+        let start = self.rewind(tokens)?;
+        let total = tokens.len() - start;
+        let aligned = base_len + (tokens.len() - 1 - base_len) / GPU_TILE * GPU_TILE;
+        let mut due = (total >= READING_MIN).then(Instant::now);
+        let mut done = start;
+        while done < tokens.len() {
+            if due.is_some_and(|due| Instant::now() >= due) {
+                due = Some(Instant::now() + READING_PAUSE);
+                if !on_event(StreamEvent::Reading { done: done - start, total }) {
+                    self.mark(&tokens[..done]);
+                    return Ok(false);
+                }
+            }
+            let stop = [base_len, aligned].into_iter().find(|stop| done < *stop).unwrap_or(tokens.len());
+            let end = (done + GPU_SLICE).min(stop);
+            model.read(&mut self.session, &tokens[done..end], tokens.get(end).copied())?;
+            done = end;
+            if done == base_len || done == aligned {
+                self.mark(&tokens[..done]);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -221,23 +297,23 @@ pub struct StreamOptions<'a> {
 
 enum Driver<'a> {
     Host(Host<'a>),
-    Device { model: &'a ivonar_cuda::CudaModel, session: ivonar_cuda::CudaSession, speculate: bool },
+    Device { model: &'a CudaModel, held: GpuCache, speculate: bool },
 }
 
 impl Driver<'_> {
     fn sample(&mut self) -> Result<Option<u32>> {
         match self {
             Driver::Host(host) => Ok(host.sampler.draw(&host.logits, &HashSet::new())),
-            Driver::Device { model, session, .. } => Ok(Some(model.sample(session)?)),
+            Driver::Device { model, held, .. } => Ok(Some(model.sample(&mut held.session)?)),
         }
     }
 
     fn resample(&mut self, banned: &HashSet<u32>) -> Result<Option<u32>> {
         match self {
             Driver::Host(host) => Ok(host.sampler.draw(&host.logits, banned)),
-            Driver::Device { model, session, .. } => {
+            Driver::Device { model, held, .. } => {
                 let list: Vec<u32> = banned.iter().copied().collect();
-                model.resample_without(session, &list)
+                model.resample_without(&mut held.session, &list)
             }
         }
     }
@@ -248,7 +324,7 @@ impl Driver<'_> {
                 host.sampler.plain(plain);
                 Ok(())
             }
-            Driver::Device { model, session, .. } => model.set_penalty(session, if plain { 1.0 } else { penalty }),
+            Driver::Device { model, held, .. } => model.set_penalty(&mut held.session, if plain { 1.0 } else { penalty }),
         }
     }
 
@@ -258,17 +334,17 @@ impl Driver<'_> {
                 host.step(token, false)?;
                 Ok(host.sampler.draw(&host.logits, &HashSet::new()))
             }
-            Driver::Device { model, session, .. } => Ok(Some(model.advance(session, token)?)),
+            Driver::Device { model, held, .. } => Ok(Some(model.advance(&mut held.session, token)?)),
         }
     }
 
     fn advance_many(&mut self, token: u32, count: usize, stops: &[u32]) -> Result<Vec<u32>> {
         match self {
-            Driver::Device { model, session, speculate } => {
+            Driver::Device { model, held, speculate } => {
                 if *speculate {
-                    model.advance_many(session, count, stops)
+                    model.advance_many(&mut held.session, count, stops)
                 } else {
-                    model.advance_many_single(session, count, stops)
+                    model.advance_many_single(&mut held.session, count, stops)
                 }
             }
             Driver::Host(host) => {
@@ -348,7 +424,7 @@ pub fn stream_text(
     rng: Rng,
     seed: Option<u64>,
     speculate: bool,
-    cache: &std::sync::Mutex<Option<ivonar_cuda::CudaSession>>,
+    cache: &std::sync::Mutex<Option<GpuCache>>,
     prompt_cache: &std::sync::Mutex<Option<PromptCache>>,
     base: Option<(&std::sync::Mutex<Option<PromptCache>>, usize)>,
     on_event: &mut dyn FnMut(StreamEvent) -> bool,
@@ -364,7 +440,7 @@ pub fn stream_tokens(
     rng: Rng,
     seed: Option<u64>,
     speculate: bool,
-    cache: &std::sync::Mutex<Option<ivonar_cuda::CudaSession>>,
+    cache: &std::sync::Mutex<Option<GpuCache>>,
     prompt_cache: &std::sync::Mutex<Option<PromptCache>>,
     base: Option<(&std::sync::Mutex<Option<PromptCache>>, usize)>,
     on_event: &mut dyn FnMut(StreamEvent) -> bool,
@@ -389,19 +465,20 @@ pub fn stream_tokens(
     let mut driver = match model {
         Model::Cuda(cuda) => {
             let cached = cache.lock().unwrap_or_else(|p| p.into_inner()).take();
-            let mut session = match cached {
-                Some(mut session) => {
-                    session.reset()?;
-                    session
-                }
-                None => cuda.session()?,
+            let mut held = match cached {
+                Some(held) => held,
+                None => GpuCache::new(cuda)?,
             };
             if let Some(seed) = seed {
-                session.seed(seed);
+                held.session.seed(seed);
             }
-            cuda.forward(&mut session, &token_ids, false)?;
-            cuda.configure_sampling(&mut session, options.temperature, options.top_k, options.repetition_penalty, &penalized)?;
-            Driver::Device { model: cuda, session, speculate }
+            let base_len = base.map(|(_, len)| len).filter(|len| *len >= BASE_MIN && *len < token_ids.len()).unwrap_or(0);
+            if !held.read(cuda, &token_ids, base_len, on_event)? {
+                *cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(held);
+                return Ok(0);
+            }
+            cuda.configure_sampling(&mut held.session, options.temperature, options.top_k, options.repetition_penalty, &penalized)?;
+            Driver::Device { model: cuda, held, speculate }
         }
         other => {
             let drafting = speculate && other.host_draft() && options.no_repeat_ngram_size == 0;
@@ -419,7 +496,7 @@ pub fn stream_tokens(
                 }
                 None => {
                     let mut start: Option<(Session, Vec<f32>, Option<DraftSync>, usize)> = None;
-                    if let Some((slot, base_len)) = base.filter(|(_, len)| *len >= 16 && *len < token_ids.len()) {
+                    if let Some((slot, base_len)) = base.filter(|(_, len)| *len >= BASE_MIN && *len < token_ids.len()) {
                         let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
                         let usable = guard.as_ref().is_some_and(|c| {
                             c.ids.as_slice() == &token_ids[..base_len]
@@ -472,9 +549,9 @@ pub fn stream_tokens(
     };
     let outcome = drive(&mut driver, tokenizer, options, &token_ids, max_context, endoftext, &stop_ids, &stop_list, on_event, trace);
     match driver {
-        Driver::Device { session, .. } => {
+        Driver::Device { held, .. } => {
             if outcome.is_ok() {
-                *cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(session);
+                *cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(held);
             }
         }
         Driver::Host(host) => {

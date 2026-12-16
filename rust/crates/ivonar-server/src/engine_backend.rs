@@ -3,7 +3,7 @@ use crate::registry::{LoadOptions, Loader};
 use crate::settings::model_defaults;
 use crate::tooling::{self, Toolbox};
 use anyhow::{bail, Result};
-use ivonar_engine::clock::Moment;
+use ivonar_engine::clock::Now;
 use ivonar_engine::{load_engine, ChatMessage, Engine, Settings, StreamEvent};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -78,20 +78,25 @@ impl Backend for EngineBackend {
             Some(toolbox) => (tooling::lines(toolbox), tooling::prefix(toolbox)),
             None => (Vec::new(), String::new()),
         };
-        self.engine.fit_messages(messages, settings, &lines, &prefix, &Moment::now()).map(|_| ())
+        self.engine.fit_messages(messages, settings, &lines, &prefix, &Now::read().moment()).map(|_| ())
     }
 
     fn stream(&self, messages: &[ChatMessage], settings: &Settings, forbid_tool_calls: bool, on_delta: &mut dyn FnMut(&str) -> bool) -> Result<GenerationResult> {
         let _guard = self.gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.engine.stream(messages, settings, &[], "", false, forbid_tool_calls, &mut |event| match event {
             StreamEvent::Text(delta) => on_delta(delta),
-            StreamEvent::Reading { .. } => true,
+            StreamEvent::Reading { .. } => on_delta(""),
         })
     }
 
     fn run(&self, messages: &[ChatMessage], settings: &Settings, toolbox: Option<&Toolbox>, on_event: &mut dyn FnMut(RunEvent) -> bool) -> Result<RunResult> {
         let _guard = self.gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.engine.run(messages, settings, toolbox, on_event)
+    }
+
+    fn aside(&self, messages: &[ChatMessage], settings: &Settings, toolbox: Option<&Toolbox>) -> Result<String> {
+        let _guard = self.gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.engine.aside(messages, settings, toolbox)
     }
 
     fn benchmark(&self, prompt: &str, tokens: usize, system: Option<&str>) -> Result<Vec<String>> {
@@ -102,7 +107,7 @@ impl Backend for EngineBackend {
         }
         messages.push(ChatMessage { role: "user".into(), content: prompt.to_string() });
         let settings = Settings { max_tokens: tokens, ..Settings::default() }.validated(self.engine.context_tokens)?;
-        let (_, text, prompt_tokens, _) = self.engine.fit_messages(&messages, &settings, &[], "", &Moment::now())?;
+        let (_, text, prompt_tokens, _) = self.engine.fit_messages(&messages, &settings, &[], "", &Now::read().moment())?;
         let ids = self.engine.tokenizer.encode(&text)?;
         let budget = self.engine.context_tokens as i64 - ids.len() as i64 - 2;
         if budget < 4 {
@@ -158,6 +163,7 @@ impl Backend for EngineBackend {
         let step_seconds = started.elapsed().as_secs_f64();
         drop(session);
         self.engine.complete(&messages, &settings)?;
+        self.engine.forget();
         let result = self.engine.complete(&messages, &settings)?;
         let threads = ivonar_cpu::pool::pool().threads();
         let mut lines = vec![

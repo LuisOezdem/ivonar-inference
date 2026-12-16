@@ -1,8 +1,10 @@
 use crate::clock::{fill_date, Moment};
+use crate::documents::question;
 use crate::engine::{ChatMessage, Engine, GenerationResult, Settings};
 use crate::generate::{TOOL_CLOSE, TOOL_OPEN};
+use crate::repair::{completed, corrected};
 use crate::stream::StreamEvent;
-use crate::tools::{error_result, final_answer_text, has_open_call, is_failed_result, parse_tool_calls, Json, ToolCall, Toolbox};
+use crate::tools::{error_result, final_answer_text, has_open_call, is_failed_result, parse_tool_calls, tool_call_text, Json, ToolCall, Toolbox, DATETIME_TOOL};
 use anyhow::Result;
 use std::collections::HashMap;
 
@@ -82,6 +84,12 @@ fn last_user_index(messages: &[ChatMessage]) -> usize {
     messages.iter().enumerate().filter(|(_, m)| m.role == "user").map(|(i, _)| i).max().unwrap_or(0)
 }
 
+fn rewritten(text: &str, calls: &[ToolCall]) -> String {
+    let before = text.find(TOOL_OPEN).map_or("", |start| &text[..start]);
+    let calls: Vec<String> = calls.iter().map(|call| tool_call_text(&call.name, &Json::Object(call.arguments.clone()))).collect();
+    format!("{before}{}", calls.join("\n"))
+}
+
 impl Engine {
     fn shrink_tool_results(&self, conversation: &mut [ChatMessage], settings: &Settings, tools: &[String], now: &Moment) -> Result<()> {
         let checked = settings.validated(self.context_tokens)?;
@@ -107,6 +115,13 @@ impl Engine {
         Ok(())
     }
 
+    pub fn aside(&self, messages: &[ChatMessage], settings: &Settings, toolbox: Option<&Toolbox>) -> Result<String> {
+        let kept = self.prompt_cache.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let run = self.run(messages, settings, toolbox, &mut |_| true);
+        *self.prompt_cache.lock().unwrap_or_else(|p| p.into_inner()) = kept;
+        Ok(run?.result.text)
+    }
+
     pub fn run(
         &self,
         messages: &[ChatMessage],
@@ -130,6 +145,8 @@ impl Engine {
             })
             .collect();
         let lines = toolbox.lines();
+        let asked: Vec<String> = messages.iter().filter(|m| m.role == "user").map(|m| question(&m.content).to_string()).collect();
+        let latest = asked.last().map(String::as_str).unwrap_or_default();
         let mut total = RunResult::default();
         total.result.finish_reason = "stop".into();
         let mut prefix = toolbox.prefix.clone();
@@ -202,7 +219,7 @@ impl Engine {
                 }
                 break;
             }
-            let turn = literal_reasoning(&text);
+            let mut turn = literal_reasoning(&text);
             let mut calls: Vec<ToolCall> = parse_tool_calls(&turn, false)
                 .iter()
                 .map(|call| match toolbox.prepare(call) {
@@ -214,6 +231,16 @@ impl Engine {
                     }
                 })
                 .collect();
+            let mut changed = false;
+            for call in calls.iter_mut().filter(|call| !toolbox.is_client(&call.name)) {
+                if let Some(better) = corrected(call, &asked) {
+                    *call = better;
+                    changed = true;
+                }
+            }
+            if changed && calls.iter().all(|call| !call.name.is_empty()) {
+                turn = rewritten(&turn, &calls);
+            }
             if calls.is_empty() {
                 let mut missing = ToolCall::new("", Default::default());
                 missing.error = Some("the tool call has no opening <tool_call> tag".to_string());
@@ -250,6 +277,7 @@ impl Engine {
                     format!("{}{}", repeated_call_note(&call.name), previous)
                 } else {
                     let content = match toolbox.execute(call) {
+                        Ok(content) if call.name == DATETIME_TOOL => completed(content, latest),
                         Ok(content) => content,
                         Err(error) => error_result(&error),
                     };

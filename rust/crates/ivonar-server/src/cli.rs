@@ -9,7 +9,7 @@ use crate::store::ChatStore;
 use crate::tooling::{self, ToolConfig, Toolbox, VisibleText};
 use anyhow::{anyhow, Result};
 use clap::{Args, Subcommand};
-use ivonar_engine::clock::{fill_date, Moment};
+use ivonar_engine::clock::{fill_date, Now};
 use ivonar_engine::{ChatMessage, Settings};
 use std::io::{BufRead, IsTerminal, Write};
 use std::net::TcpListener;
@@ -80,6 +80,8 @@ pub struct ServeArgs {
     pub host: String,
     #[arg(long, default_value_t = 8000, help = "Preferred port; the next free one is used if busy.")]
     pub port: u16,
+    #[arg(long, value_name = "NAME", help = "Accept requests for this host name, for example behind a reverse proxy; may be given more than once. Addresses and names of the local network always work.")]
+    pub allow_host: Vec<String>,
     #[arg(long, help = "Do not open the chat page in a browser.")]
     pub no_browser: bool,
     #[arg(long, help = "Directory that keeps the chat history of the web page (default ~/.ivonar/chats).")]
@@ -410,6 +412,7 @@ pub fn serve(args: &ServeArgs, runtime: &Runtime, console: &mut Console) -> Resu
         pull: Some(pull),
         tools: Some(tools.clone()),
         warm: true,
+        hosts: args.allow_host.iter().chain([&args.host]).cloned().collect(),
     });
     let (listener, port) = free_port(&args.host, args.port)?;
     let shown = if args.host == "0.0.0.0" || args.host == "::" { "127.0.0.1" } else { args.host.as_str() };
@@ -654,7 +657,7 @@ pub fn chat(args: &ChatArgs, runtime: &Runtime, console: &mut Console, root: Opt
                 }
                 "/system" => {
                     if rest.is_empty() {
-                        let filled = fill_date(&system, &Moment::now());
+                        let filled = fill_date(&system, &Now::read().moment());
                         console.say(&format!("[INFO] system: {}", if filled.is_empty() { "(none)" } else { filled.as_str() }));
                     } else if rest == "off" {
                         system.clear();

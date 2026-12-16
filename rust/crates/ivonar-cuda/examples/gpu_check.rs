@@ -19,7 +19,7 @@ struct Options {
 
 fn options() -> Result<Options> {
     let mut args = std::env::args().skip(1);
-    let command = args.next().context("usage: gpu_check <parity|bench|chat> <model> [options]")?;
+    let command = args.next().context("usage: gpu_check <parity|bench|sampling|grow|prefill|resume> <model> [options]")?;
     let model = PathBuf::from(args.next().context("missing model path")?);
     let mut options = Options { command, model, work: None, tokens: 256, cache: "latent8".into(), device: 0, prompt_tokens: 0 };
     while let Some(flag) = args.next() {
@@ -304,6 +304,37 @@ fn grow(options: &Options) -> Result<()> {
     Ok(())
 }
 
+fn resume(options: &Options) -> Result<()> {
+    let (model, _) = load(options)?;
+    let vocab = model.config().vocab_size as u64;
+    let ids: Vec<u32> = (0..3000u64).map(|i| (2 + (i * 7919 + 13) % (vocab - 2)) as u32).collect();
+    let mut whole = model.session()?;
+    model.read(&mut whole, &ids, None)?;
+    let expected = model.logits(&mut whole)?;
+    for cut in [1usize, 63, 64, 65, 1000, 2999] {
+        let mut session = model.session()?;
+        model.read(&mut session, &ids[..cut], Some(ids[cut]))?;
+        let snapshot = session.snapshot()?;
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            model.read(&mut session, &ids[cut..], None)?;
+            let logits = model.logits(&mut session)?;
+            let first = argmax(&logits);
+            let answer = if model.has_draft() { model.greedy_speculative(&mut session, first, 48, &[])? } else { model.greedy(&mut session, first, 48, &[])? };
+            runs.push((logits, answer));
+            session.restore(&snapshot)?;
+        }
+        println!(
+            "read {cut} + {}: against one read max |logit diff| {:.4}, after a restore {:.4}, answers after the restore equal {}",
+            ids.len() - cut,
+            max_gap(&runs[0].0, &expected),
+            max_gap(&runs[0].0, &runs[1].0),
+            runs[0].1 == runs[1].1
+        );
+    }
+    Ok(())
+}
+
 fn drive(model: &CudaModel, session: &mut CudaSession, steps: usize, speculate: bool) -> Result<(Vec<u32>, f64)> {
     let start = Instant::now();
     let mut tokens = Vec::new();
@@ -398,6 +429,7 @@ fn main() -> Result<()> {
         "sampling" => sampling(&options),
         "grow" => grow(&options),
         "prefill" => prefill_speed(&options),
+        "resume" => resume(&options),
         other => bail!("unknown command {other}"),
     }
 }

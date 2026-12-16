@@ -25,12 +25,13 @@
 #define RECURRENT_MAX_THREADS 1024
 #define RECURRENT_MAX_STATE 512
 #ifndef TILE
-#define TILE 32
+#define TILE 64
 #endif
 #define TILE_STATE 16
 #define TILE_HEAD 128
 #define TILE_TAPS 8
 #define TILE_PHASE 4
+#define RECURRENT_SPAN 32
 #ifndef GEMM_MIN_BLOCKS
 #define GEMM_MIN_BLOCKS 2
 #endif
@@ -130,6 +131,15 @@ __device__ __forceinline__ int q8_offset(int i) {
   return u * 64 + slot * 16 + (i & 3) * 4 + ((i >> 2) & 3);
 }
 
+__device__ __forceinline__ int q8_lane_offset(int i) {
+  return (i >> 6) * 64 + (i & 3) * 16 + ((i >> 4) & 3) * 4 + ((i >> 2) & 3);
+}
+
+template <bool LANED>
+__device__ __forceinline__ int q8_slot(int i) {
+  return LANED ? q8_lane_offset(i) : q8_offset(i);
+}
+
 template <int MODE>
 __device__ __forceinline__ float source_value(
     const float* __restrict__ input, const float* __restrict__ aux, int i, int n, int splits) {
@@ -150,7 +160,7 @@ __device__ __forceinline__ float source_value(
   return input[i];
 }
 
-template <int MODE, int PER_THREAD>
+template <int MODE, int PER_THREAD, bool LANED = false>
 __device__ __forceinline__ float quantize_source(
     const float* __restrict__ input, const float* __restrict__ aux, int n, float eps, int splits,
     signed char* q8, int* xsum, float* slots) {
@@ -170,7 +180,7 @@ __device__ __forceinline__ float quantize_source(
     values[k] = v;
     squares += v * v;
   }
-  for (int i = n + tid; i < chunks * 64; i += THREADS) q8[q8_offset(i)] = 0;
+  for (int i = n + tid; i < chunks * 64; i += THREADS) q8[q8_slot<LANED>(i)] = 0;
   if (MODE == MODE_NORM) {
     squares = block_sum(squares, slots);
     const float inv_rms = 1.0f / sqrtf(squares / (float)n + eps);
@@ -187,10 +197,10 @@ __device__ __forceinline__ float quantize_source(
 #pragma unroll
   for (int k = 0; k < PER_THREAD; ++k) {
     const int i = tid + k * THREADS;
-    if (i < n) q8[q8_offset(i)] = (signed char)(int)rintf(values[k] / scale);
+    if (i < n) q8[q8_slot<LANED>(i)] = (signed char)(int)rintf(values[k] / scale);
   }
   __syncthreads();
-  if (tid < chunks) {
+  if (!LANED && tid < chunks) {
     const int* words = (const int*)q8 + tid * 16;
     int total = 0;
 #pragma unroll
@@ -201,7 +211,7 @@ __device__ __forceinline__ float quantize_source(
   return scale;
 }
 
-template <int MODE>
+template <int MODE, bool LANED = false>
 __device__ __forceinline__ float quantize_stream(
     const float* __restrict__ input, const float* __restrict__ aux, int n, float eps, int splits,
     signed char* q8, int* xsum, float* slots) {
@@ -225,14 +235,14 @@ __device__ __forceinline__ float quantize_stream(
   }
   amax = block_max(amax, slots + 32);
   const float scale = fmaxf(amax / 127.0f, 1e-5f);
-  for (int i = n + tid; i < chunks * 64; i += THREADS) q8[q8_offset(i)] = 0;
+  for (int i = n + tid; i < chunks * 64; i += THREADS) q8[q8_slot<LANED>(i)] = 0;
   for (int i = tid; i < n; i += THREADS) {
     float v = source_value<MODE>(input, aux, i, n, splits);
     if (MODE == MODE_NORM) v = fminf(fmaxf(v * inv_rms, -8.0f), 8.0f) * aux[i];
-    q8[q8_offset(i)] = (signed char)(int)rintf(v / scale);
+    q8[q8_slot<LANED>(i)] = (signed char)(int)rintf(v / scale);
   }
   __syncthreads();
-  if (tid < chunks) {
+  if (!LANED && tid < chunks) {
     const int* words = (const int*)q8 + tid * 16;
     int total = 0;
 #pragma unroll
@@ -639,30 +649,21 @@ extern "C" __global__ void __launch_bounds__(THREADS) gather_token(
       int splits, signed char* __restrict__ q8_out, int* __restrict__ xsum_out, float* __restrict__ scale_out
 #define QUANT_TILE_PASS input, in_stride, aux, n, eps, splits, q8_out, xsum_out, scale_out
 
-template <int MODE, int PER_THREAD>
+template <int MODE, int PER_THREAD, bool LANED = false>
 __device__ __forceinline__ void quantize_tile_body(QUANT_TILE_ARGS) {
   __shared__ float slots[64];
   const int t = blockIdx.x;
   const int chunks = (n + 63) >> 6;
   const float scale =
       PER_THREAD < 0
-          ? quantize_stream<MODE>(input + (size_t)t * in_stride, aux, n, eps, splits,
+          ? quantize_stream<MODE, LANED>(input + (size_t)t * in_stride, aux, n, eps, splits,
                                   q8_out + (size_t)t * chunks * 64, xsum_out + (size_t)t * chunks, slots)
-          : quantize_source<MODE, (PER_THREAD > 0 ? PER_THREAD : 1)>(
+          : quantize_source<MODE, (PER_THREAD > 0 ? PER_THREAD : 1), LANED>(
                 input + (size_t)t * in_stride, aux, n, eps, splits, q8_out + (size_t)t * chunks * 64,
                 xsum_out + (size_t)t * chunks, slots);
   if (threadIdx.x == 0) scale_out[t] = scale;
 }
 
-extern "C" __global__ void __launch_bounds__(THREADS) quantize_tile_plain(QUANT_TILE_ARGS) {
-  quantize_tile_body<MODE_PLAIN, NARROW_PER_THREAD>(QUANT_TILE_PASS);
-}
-extern "C" __global__ void __launch_bounds__(THREADS) quantize_tile_plain_mid(QUANT_TILE_ARGS) {
-  quantize_tile_body<MODE_PLAIN, MID_PER_THREAD>(QUANT_TILE_PASS);
-}
-extern "C" __global__ void __launch_bounds__(THREADS) quantize_tile_plain_wide(QUANT_TILE_ARGS) {
-  quantize_tile_body<MODE_PLAIN, STREAM_PER_THREAD>(QUANT_TILE_PASS);
-}
 extern "C" __global__ void __launch_bounds__(THREADS) quantize_tile_norm(QUANT_TILE_ARGS) {
   quantize_tile_body<MODE_NORM, NARROW_PER_THREAD>(QUANT_TILE_PASS);
 }
@@ -671,6 +672,189 @@ extern "C" __global__ void __launch_bounds__(THREADS) quantize_tile_norm_mid(QUA
 }
 extern "C" __global__ void __launch_bounds__(THREADS) quantize_tile_norm_wide(QUANT_TILE_ARGS) {
   quantize_tile_body<MODE_NORM, STREAM_PER_THREAD>(QUANT_TILE_PASS);
+}
+#define GEMM_ARGS                                                                                        \
+  const signed char* __restrict__ q8_in, const int* __restrict__ xsum_in, const float* __restrict__ scale_in, \
+      const u8* __restrict__ packed, const half_t* __restrict__ scales, const float* __restrict__ bias,    \
+      float* __restrict__ output, int rows, int n, int row_bytes, int groups, int lanes, int out_stride, int m
+#define GEMM_PASS q8_in, xsum_in, scale_in, packed, scales, bias, output, rows, n, row_bytes, groups, lanes, out_stride, m
+
+#ifdef TENSOR_CORES
+extern "C" __global__ void __launch_bounds__(THREADS) quantize_lane_plain(QUANT_TILE_ARGS) {
+  quantize_tile_body<MODE_PLAIN, NARROW_PER_THREAD, true>(QUANT_TILE_PASS);
+}
+extern "C" __global__ void __launch_bounds__(THREADS) quantize_lane_plain_mid(QUANT_TILE_ARGS) {
+  quantize_tile_body<MODE_PLAIN, MID_PER_THREAD, true>(QUANT_TILE_PASS);
+}
+extern "C" __global__ void __launch_bounds__(THREADS) quantize_lane_plain_wide(QUANT_TILE_ARGS) {
+  quantize_tile_body<MODE_PLAIN, STREAM_PER_THREAD, true>(QUANT_TILE_PASS);
+}
+extern "C" __global__ void __launch_bounds__(THREADS) quantize_lane_norm(QUANT_TILE_ARGS) {
+  quantize_tile_body<MODE_NORM, NARROW_PER_THREAD, true>(QUANT_TILE_PASS);
+}
+extern "C" __global__ void __launch_bounds__(THREADS) quantize_lane_norm_mid(QUANT_TILE_ARGS) {
+  quantize_tile_body<MODE_NORM, MID_PER_THREAD, true>(QUANT_TILE_PASS);
+}
+extern "C" __global__ void __launch_bounds__(THREADS) quantize_lane_norm_wide(QUANT_TILE_ARGS) {
+  quantize_tile_body<MODE_NORM, STREAM_PER_THREAD, true>(QUANT_TILE_PASS);
+}
+extern "C" __global__ void __launch_bounds__(THREADS) quantize_lane_attn(QUANT_TILE_ARGS) {
+  quantize_tile_body<MODE_ATTN, NARROW_PER_THREAD, true>(QUANT_TILE_PASS);
+}
+extern "C" __global__ void __launch_bounds__(THREADS) quantize_lane_attn_mid(QUANT_TILE_ARGS) {
+  quantize_tile_body<MODE_ATTN, MID_PER_THREAD, true>(QUANT_TILE_PASS);
+}
+extern "C" __global__ void __launch_bounds__(THREADS) quantize_lane_attn_wide(QUANT_TILE_ARGS) {
+  quantize_tile_body<MODE_ATTN, STREAM_PER_THREAD, true>(QUANT_TILE_PASS);
+}
+
+#define MMA_TOKENS (TILE / 8)
+#define MMA_STACKS 2
+#define WIDE_PARTS 4
+#define WIDE_STACKS 3
+
+__device__ __forceinline__ void mma_s8(int* d, const int* a, int b0, int b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void mma_f16(float* d, const unsigned int* a, unsigned int b0, unsigned int b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ int trits(unsigned int word, int shift) {
+  return (int)(((((word >> shift) & 0x03030303u) | 0x80808080u) - 0x01010101u) ^ 0x80808080u);
+}
+
+template <int EPI, int PARTS>
+__device__ __forceinline__ void gemm_mma_body(GEMM_ARGS) {
+  __shared__ __align__(16) float shares[PARTS > 1 ? (PARTS - 1) * WIDE_STACKS : 1][32][MMA_TOKENS * 4];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int gid = lane >> 2, tig = lane & 3;
+  const int chunks = (n + 63) >> 6;
+  const int part = warp % PARTS, stack = warp / PARTS, stacks = (blockDim.x >> 5) / PARTS;
+  const int upper = (blockIdx.x * stacks + stack) * 16 + gid, lower = upper + 8;
+  const bool has_upper = upper < rows, has_lower = lower < rows;
+  const uint4* upper_codes = (const uint4*)(packed + (size_t)(has_upper ? upper : 0) * row_bytes);
+  const uint4* lower_codes = (const uint4*)(packed + (size_t)(has_lower ? lower : 0) * row_bytes);
+  const half_t* upper_scales = scales + (size_t)(has_upper ? upper : 0) * groups;
+  const half_t* lower_scales = scales + (size_t)(has_lower ? lower : 0) * groups;
+  const int4* active = (const int4*)q8_in + (size_t)gid * chunks * 4 + tig;
+  const size_t step = (size_t)8 * chunks * 4;
+  float acc[MMA_TOKENS][4];
+#pragma unroll
+  for (int k = 0; k < MMA_TOKENS; ++k) {
+#pragma unroll
+    for (int c = 0; c < 4; ++c) acc[k][c] = 0.0f;
+  }
+  for (int g = part * groups / PARTS; g < (part + 1) * groups / PARTS; ++g) {
+    int sums[MMA_TOKENS][4];
+#pragma unroll
+    for (int k = 0; k < MMA_TOKENS; ++k) {
+#pragma unroll
+      for (int c = 0; c < 4; ++c) sums[k][c] = 0;
+    }
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      const int u = 2 * g + half;
+      if (u < chunks) {
+        const uint4 p = __ldg(upper_codes + u), q = __ldg(lower_codes + u);
+        const int shift = 2 * tig;
+        const int first[4] = {trits(p.x, shift), trits(q.x, shift), trits(p.y, shift), trits(q.y, shift)};
+        const int second[4] = {trits(p.z, shift), trits(q.z, shift), trits(p.w, shift), trits(q.w, shift)};
+#pragma unroll
+        for (int k = 0; k < MMA_TOKENS; ++k) {
+          const int4 x = __ldg(active + k * step + (size_t)u * 4);
+          mma_s8(sums[k], first, x.x, x.y);
+          mma_s8(sums[k], second, x.z, x.w);
+        }
+      }
+    }
+    const float upper_scale = h2f(upper_scales[g]), lower_scale = h2f(lower_scales[g]);
+#pragma unroll
+    for (int k = 0; k < MMA_TOKENS; ++k) {
+      acc[k][0] += (float)sums[k][0] * upper_scale;
+      acc[k][1] += (float)sums[k][1] * upper_scale;
+      acc[k][2] += (float)sums[k][2] * lower_scale;
+      acc[k][3] += (float)sums[k][3] * lower_scale;
+    }
+  }
+  if (PARTS > 1) {
+    if (part != 0) {
+#pragma unroll
+      for (int k = 0; k < MMA_TOKENS; ++k) {
+        *(float4*)&shares[stack * (PARTS - 1) + part - 1][lane][k * 4] = make_float4(acc[k][0], acc[k][1], acc[k][2], acc[k][3]);
+      }
+    }
+    __syncthreads();
+    if (part != 0) return;
+#pragma unroll
+    for (int other = 0; other < PARTS - 1; ++other) {
+#pragma unroll
+      for (int k = 0; k < MMA_TOKENS; ++k) {
+        const float4 share = *(const float4*)&shares[stack * (PARTS - 1) + other][lane][k * 4];
+        acc[k][0] += share.x;
+        acc[k][1] += share.y;
+        acc[k][2] += share.z;
+        acc[k][3] += share.w;
+      }
+    }
+  }
+  const float upper_bias = has_upper && bias ? bias[upper] : 0.0f;
+  const float lower_bias = has_lower && bias ? bias[lower] : 0.0f;
+#pragma unroll
+  for (int k = 0; k < MMA_TOKENS; ++k) {
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+      const int t = 8 * k + 2 * tig + c;
+      const float factor = scale_in[t];
+      const float above = acc[k][c] * factor + upper_bias;
+      const float below = acc[k][2 + c] * factor + lower_bias;
+      float* line = output + (size_t)t * out_stride;
+      if (EPI == EPI_SILU_PAIR) {
+        const float above_partner = __shfl_xor_sync(0xffffffffu, above, 4);
+        const float below_partner = __shfl_xor_sync(0xffffffffu, below, 4);
+        if ((gid & 1) == 0) {
+          if (has_upper) line[upper >> 1] = silu_f(above) * above_partner;
+          if (has_lower) line[lower >> 1] = silu_f(below) * below_partner;
+        }
+      } else {
+        if (has_upper) line[upper] = EPI == EPI_RESIDUAL ? line[upper] + above : above;
+        if (has_lower) line[lower] = EPI == EPI_RESIDUAL ? line[lower] + below : below;
+      }
+    }
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(MMA_STACKS * 32) gemm_mma_store(GEMM_ARGS) {
+  gemm_mma_body<EPI_STORE, 1>(GEMM_PASS);
+}
+extern "C" __global__ void __launch_bounds__(MMA_STACKS * 32) gemm_mma_residual(GEMM_ARGS) {
+  gemm_mma_body<EPI_RESIDUAL, 1>(GEMM_PASS);
+}
+extern "C" __global__ void __launch_bounds__(MMA_STACKS * 32) gemm_mma_silu_pair(GEMM_ARGS) {
+  gemm_mma_body<EPI_SILU_PAIR, 1>(GEMM_PASS);
+}
+extern "C" __global__ void __launch_bounds__(WIDE_STACKS * WIDE_PARTS * 32) gemm_mma_store_wide(GEMM_ARGS) {
+  gemm_mma_body<EPI_STORE, WIDE_PARTS>(GEMM_PASS);
+}
+extern "C" __global__ void __launch_bounds__(WIDE_STACKS * WIDE_PARTS * 32) gemm_mma_residual_wide(GEMM_ARGS) {
+  gemm_mma_body<EPI_RESIDUAL, WIDE_PARTS>(GEMM_PASS);
+}
+#else
+extern "C" __global__ void __launch_bounds__(THREADS) quantize_tile_plain(QUANT_TILE_ARGS) {
+  quantize_tile_body<MODE_PLAIN, NARROW_PER_THREAD>(QUANT_TILE_PASS);
+}
+extern "C" __global__ void __launch_bounds__(THREADS) quantize_tile_plain_mid(QUANT_TILE_ARGS) {
+  quantize_tile_body<MODE_PLAIN, MID_PER_THREAD>(QUANT_TILE_PASS);
+}
+extern "C" __global__ void __launch_bounds__(THREADS) quantize_tile_plain_wide(QUANT_TILE_ARGS) {
+  quantize_tile_body<MODE_PLAIN, STREAM_PER_THREAD>(QUANT_TILE_PASS);
 }
 extern "C" __global__ void __launch_bounds__(THREADS) quantize_tile_attn(QUANT_TILE_ARGS) {
   quantize_tile_body<MODE_ATTN, NARROW_PER_THREAD>(QUANT_TILE_PASS);
@@ -681,12 +865,6 @@ extern "C" __global__ void __launch_bounds__(THREADS) quantize_tile_attn_mid(QUA
 extern "C" __global__ void __launch_bounds__(THREADS) quantize_tile_attn_wide(QUANT_TILE_ARGS) {
   quantize_tile_body<MODE_ATTN, STREAM_PER_THREAD>(QUANT_TILE_PASS);
 }
-
-#define GEMM_ARGS                                                                                        \
-  const signed char* __restrict__ q8_in, const int* __restrict__ xsum_in, const float* __restrict__ scale_in, \
-      const u8* __restrict__ packed, const half_t* __restrict__ scales, const float* __restrict__ bias,    \
-      float* __restrict__ output, int rows, int n, int row_bytes, int groups, int lanes, int out_stride, int m
-#define GEMM_PASS q8_in, xsum_in, scale_in, packed, scales, bias, output, rows, n, row_bytes, groups, lanes, out_stride, m
 
 template <int EPI, int GROUP, int CAP>
 __device__ __forceinline__ void gemm_tile_body(GEMM_ARGS) {
@@ -772,6 +950,7 @@ extern "C" __global__ void __launch_bounds__(THREADS, GEMM_MIN_BLOCKS) gemm_tile
 extern "C" __global__ void __launch_bounds__(THREADS, GEMM_MIN_BLOCKS) gemm_tile_silu_pair_wide(GEMM_ARGS) {
   gemm_tile_body<EPI_SILU_PAIR, TILE_GROUP_WIDE, WINDOW_CHUNKS>(GEMM_PASS);
 }
+#endif
 
 extern "C" __global__ void __launch_bounds__(RECURRENT_MAX_THREADS) recurrent_tile(
     const float* __restrict__ proj, int proj_stride, const float* __restrict__ conv_weight,
@@ -779,112 +958,116 @@ extern "C" __global__ void __launch_bounds__(RECURRENT_MAX_THREADS) recurrent_ti
     const float* __restrict__ theta, const float* __restrict__ skip, float* __restrict__ ssm_state,
     float* __restrict__ prev_force, float* __restrict__ output, int hidden, int state_dim, int head_dim,
     int conv_taps, float half_dt_min, float half_dt_range, int m, const long long* __restrict__ valid_ptr) {
-  __shared__ float coefficients[TILE][TILE_STATE * 5];
-  __shared__ float values[TILE][TILE_HEAD];
+  __shared__ float coefficients[RECURRENT_SPAN][TILE_STATE * 5];
+  __shared__ float values[RECURRENT_SPAN][TILE_HEAD];
   __shared__ float partial[TILE_PHASE][RECURRENT_MAX_THREADS];
   const int head = blockIdx.x, tid = threadIdx.x;
   const int s = tid / head_dim, dim = tid - s * head_dim;
   const int c = head * head_dim + dim;
-  const int valid = min((int)(*valid_ptr), m);
+  const int filled = min((int)(*valid_ptr), m);
   const size_t slot = (size_t)(head * state_dim + s) * head_dim + dim;
   float force_prev = prev_force[slot];
   float sr = ssm_state[slot * 2], si = ssm_state[slot * 2 + 1];
-  for (int index = tid; index < head_dim * valid; index += blockDim.x) {
-    const int t = index / head_dim, d = index - t * head_dim;
-    values[t][d] = proj[(size_t)t * proj_stride + head * head_dim + d];
-  }
-  for (int index = tid; index < state_dim * valid; index += blockDim.x) {
-    const int t = index / state_dim, ss = index - t * state_dim;
-    const float* bcdt = proj + (size_t)t * proj_stride + 2 * hidden + head * 3 * state_dim;
-    const float half_dt = half_dt_min + sigmoid_f(bcdt[2 * state_dim + ss]) * half_dt_range;
-    const int hs = head * state_dim + ss;
-    const float magnitude = expf(2.0f * half_dt * decay[hs]);
-    float sn, cs;
-    sincosf(2.0f * half_dt * theta[hs], &sn, &cs);
-    float* co = coefficients[t] + ss * 5;
-    co[0] = tanhf(bcdt[ss]);
-    co[1] = tanhf(bcdt[state_dim + ss]);
-    co[2] = half_dt;
-    co[3] = magnitude * cs;
-    co[4] = magnitude * sn;
-  }
-  __syncthreads();
-  if (s == 0) {
-    const float* taps = conv_weight + c * conv_taps;
-    float* window = conv_state + c * (conv_taps - 1);
-    const float bias_c = conv_bias[c];
-    float ring[TILE_TAPS];
-#pragma unroll
-    for (int k = 0; k < TILE_TAPS; ++k) ring[k] = k < conv_taps - 1 ? window[k] : 0.0f;
-    for (int t = 0; t < valid; ++t) {
-      const float incoming = values[t][dim];
-      float conv = bias_c;
-#pragma unroll
-      for (int k = 0; k < TILE_TAPS; ++k) {
-        if (k < conv_taps - 1) conv += taps[k] * ring[k];
-      }
-      conv += taps[conv_taps - 1] * incoming;
-#pragma unroll
-      for (int k = 0; k < TILE_TAPS - 1; ++k) {
-        if (k < conv_taps - 2) ring[k] = ring[k + 1];
-      }
-#pragma unroll
-      for (int k = 0; k < TILE_TAPS; ++k) {
-        if (k == conv_taps - 2) ring[k] = incoming;
-      }
-      values[t][dim] = silu_f(conv);
+  for (int from = 0; from < filled; from += RECURRENT_SPAN) {
+    const int valid = min(filled - from, RECURRENT_SPAN);
+    const float* lines = proj + (size_t)from * proj_stride;
+    for (int index = tid; index < head_dim * valid; index += blockDim.x) {
+      const int t = index / head_dim, d = index - t * head_dim;
+      values[t][d] = lines[(size_t)t * proj_stride + head * head_dim + d];
     }
-#pragma unroll
-    for (int k = 0; k < TILE_TAPS; ++k) {
-      if (k < conv_taps - 1) window[k] = ring[k];
-    }
-  }
-  __syncthreads();
-  float gates[TILE_PHASE];
-  if (s == 0) {
-#pragma unroll
-    for (int k = 0; k < TILE_PHASE; ++k) gates[k] = k < valid ? proj[(size_t)k * proj_stride + hidden + c] : 0.0f;
-  }
-  for (int base = 0; base < valid; base += TILE_PHASE) {
-#pragma unroll
-    for (int k = 0; k < TILE_PHASE; ++k) {
-      const int t = base + k;
-      if (t < valid) {
-        const float* co = coefficients[t] + s * 5;
-        const float force = co[0] * values[t][dim];
-        const float dr = (force + co[3] * force_prev) * co[2];
-        const float di = (co[4] * force_prev) * co[2];
-        const float nr = sr * co[3] - si * co[4] + dr;
-        const float ni = sr * co[4] + si * co[3] + di;
-        sr = nr;
-        si = ni;
-        force_prev = force;
-        partial[k][tid] = co[1] * nr;
-      }
-    }
-    float next_gates[TILE_PHASE];
-    if (s == 0) {
-#pragma unroll
-      for (int k = 0; k < TILE_PHASE; ++k) {
-        const int t = base + TILE_PHASE + k;
-        next_gates[k] = t < valid ? proj[(size_t)t * proj_stride + hidden + c] : 0.0f;
-      }
+    for (int index = tid; index < state_dim * valid; index += blockDim.x) {
+      const int t = index / state_dim, ss = index - t * state_dim;
+      const float* bcdt = lines + (size_t)t * proj_stride + 2 * hidden + head * 3 * state_dim;
+      const float half_dt = half_dt_min + sigmoid_f(bcdt[2 * state_dim + ss]) * half_dt_range;
+      const int hs = head * state_dim + ss;
+      const float magnitude = expf(2.0f * half_dt * decay[hs]);
+      float sn, cs;
+      sincosf(2.0f * half_dt * theta[hs], &sn, &cs);
+      float* co = coefficients[t] + ss * 5;
+      co[0] = tanhf(bcdt[ss]);
+      co[1] = tanhf(bcdt[state_dim + ss]);
+      co[2] = half_dt;
+      co[3] = magnitude * cs;
+      co[4] = magnitude * sn;
     }
     __syncthreads();
     if (s == 0) {
+      const float* taps = conv_weight + c * conv_taps;
+      float* window = conv_state + c * (conv_taps - 1);
+      const float bias_c = conv_bias[c];
+      float ring[TILE_TAPS];
+#pragma unroll
+      for (int k = 0; k < TILE_TAPS; ++k) ring[k] = k < conv_taps - 1 ? window[k] : 0.0f;
+      for (int t = 0; t < valid; ++t) {
+        const float incoming = values[t][dim];
+        float conv = bias_c;
+#pragma unroll
+        for (int k = 0; k < TILE_TAPS; ++k) {
+          if (k < conv_taps - 1) conv += taps[k] * ring[k];
+        }
+        conv += taps[conv_taps - 1] * incoming;
+#pragma unroll
+        for (int k = 0; k < TILE_TAPS - 1; ++k) {
+          if (k < conv_taps - 2) ring[k] = ring[k + 1];
+        }
+#pragma unroll
+        for (int k = 0; k < TILE_TAPS; ++k) {
+          if (k == conv_taps - 2) ring[k] = incoming;
+        }
+        values[t][dim] = silu_f(conv);
+      }
+#pragma unroll
+      for (int k = 0; k < TILE_TAPS; ++k) {
+        if (k < conv_taps - 1) window[k] = ring[k];
+      }
+    }
+    __syncthreads();
+    float gates[TILE_PHASE];
+    if (s == 0) {
+#pragma unroll
+      for (int k = 0; k < TILE_PHASE; ++k) gates[k] = k < valid ? lines[(size_t)k * proj_stride + hidden + c] : 0.0f;
+    }
+    for (int base = 0; base < valid; base += TILE_PHASE) {
 #pragma unroll
       for (int k = 0; k < TILE_PHASE; ++k) {
         const int t = base + k;
         if (t < valid) {
-          float total = 0.0f;
-          for (int j = 0; j < state_dim; ++j) total += partial[k][j * head_dim + dim];
-          output[(size_t)t * hidden + c] = (total + skip[c] * values[t][dim]) * sigmoid_f(gates[k]);
+          const float* co = coefficients[t] + s * 5;
+          const float force = co[0] * values[t][dim];
+          const float dr = (force + co[3] * force_prev) * co[2];
+          const float di = (co[4] * force_prev) * co[2];
+          const float nr = sr * co[3] - si * co[4] + dr;
+          const float ni = sr * co[4] + si * co[3] + di;
+          sr = nr;
+          si = ni;
+          force_prev = force;
+          partial[k][tid] = co[1] * nr;
         }
       }
-    }
-    __syncthreads();
+      float next_gates[TILE_PHASE];
+      if (s == 0) {
 #pragma unroll
-    for (int k = 0; k < TILE_PHASE; ++k) gates[k] = next_gates[k];
+        for (int k = 0; k < TILE_PHASE; ++k) {
+          const int t = base + TILE_PHASE + k;
+          next_gates[k] = t < valid ? lines[(size_t)t * proj_stride + hidden + c] : 0.0f;
+        }
+      }
+      __syncthreads();
+      if (s == 0) {
+#pragma unroll
+        for (int k = 0; k < TILE_PHASE; ++k) {
+          const int t = base + k;
+          if (t < valid) {
+            float total = 0.0f;
+            for (int j = 0; j < state_dim; ++j) total += partial[k][j * head_dim + dim];
+            output[(size_t)(from + t) * hidden + c] = (total + skip[c] * values[t][dim]) * sigmoid_f(gates[k]);
+          }
+        }
+      }
+      __syncthreads();
+#pragma unroll
+      for (int k = 0; k < TILE_PHASE; ++k) gates[k] = next_gates[k];
+    }
   }
   ssm_state[slot * 2] = sr;
   ssm_state[slot * 2 + 1] = si;
@@ -2135,16 +2318,19 @@ extern "C" __global__ void __launch_bounds__(THREADS) draft_combine(
 #define LAT_CHUNKS (LAT_DIM / 16)
 #define LAT_QUADS (LAT_DIM / 4)
 #define LAT_QPT ((LAT_QUADS + LAT_THREADS - 1) / LAT_THREADS)
-#define LAT_RECORD (LAT_DIM + 2)
+#define LAT_LEAD 4
+#define LAT_RECORD (LAT_LEAD + LAT_DIM)
 #define LAT_ROW (LAT_DIM + 16)
 #define QA_STRIDE (LAT_DIM + ROPE_DIM)
-#define MMA_RDIM ((ROPE_DIM + 15) / 16 * 16)
-#define MMA_QH (LAT_DIM + MMA_RDIM)
 #define NOPE_DIM (HEAD_DIM - ROPE_DIM)
 #define ROPE_KEYS (NUM_HEADS / ROPE_GROUP)
 #define LAT_HEADS (NUM_HEADS / HEAD_SPLIT)
 #define LAT_KEYS (LAT_HEADS / ROPE_GROUP)
 #define HALF_LIMIT 65504.0f
+#define SWEEP_WARPS (LAT_DIM / 64)
+#define SWEEP_SPAN (SWEEP_WARPS * 64)
+#define SWEEP_FIXED 16256.0f
+#define SWEEP_RECORD (2 * LAT_DIM + 2 * ROPE_DIM + 16)
 
 #ifdef ROPE_INT8
 #ifndef ROPE_QG
@@ -2178,13 +2364,19 @@ __device__ __forceinline__ void latent_split(int total, int max_splits, int& per
   active = (tiles + per - 1) / per;
 }
 
+__device__ __forceinline__ int sweep_reach(int total, int max_splits) {
+  const int spans = (total + SWEEP_SPAN - 1) / SWEEP_SPAN;
+  return (spans + max_splits - 1) / max_splits * SWEEP_SPAN;
+}
+
 extern "C" __global__ void __launch_bounds__(LAT_THREADS) latent_prepare(
     const float* __restrict__ qlk, int qlk_stride, const float* __restrict__ rope,
     const long long* __restrict__ position, const long long* __restrict__ cache, const u8* __restrict__ packed,
     const half_t* __restrict__ scales, int row_bytes, int groups, int latent_offset, int k_rope_offset,
-    float scale, float* __restrict__ qa, half_t* __restrict__ qa_halves, int* __restrict__ qa_exp, int m,
+    float scale, float* __restrict__ qa, signed char* __restrict__ sweep, int m,
     const long long* __restrict__ valid_ptr, const u8* __restrict__ next, int next_bytes) {
   __shared__ float qs[HEAD_DIM];
+  __shared__ float turned[ROPE_DIM];
   __shared__ float slots[64];
   prefetch_l2(next, next_bytes);
   const int r = blockIdx.y, tid = threadIdx.x;
@@ -2194,15 +2386,15 @@ extern "C" __global__ void __launch_bounds__(LAT_THREADS) latent_prepare(
   const float* q_row = qlk + (size_t)r * qlk_stride;
   if (blockIdx.x < NUM_HEADS) {
     const int head = blockIdx.x;
-    float* out = qa + ((size_t)r * NUM_HEADS + head) * QA_STRIDE;
+    const size_t query = (size_t)r * NUM_HEADS + head;
     for (int d = tid; d < NOPE_DIM; d += LAT_THREADS) qs[d] = q_row[head * HEAD_DIM + d] * scale;
     for (int pair = tid; pair < ROPE_DIM / 2; pair += LAT_THREADS) {
       const size_t slot = ((size_t)pos * HALF_DIM + NOPE_DIM / 2 + pair) * 2;
       const float cr = rope[slot], ci = rope[slot + 1];
       const float q0 = q_row[head * HEAD_DIM + NOPE_DIM + 2 * pair];
       const float q1 = q_row[head * HEAD_DIM + NOPE_DIM + 2 * pair + 1];
-      out[LAT_DIM + 2 * pair] = (q0 * cr - q1 * ci) * scale;
-      out[LAT_DIM + 2 * pair + 1] = (q0 * ci + q1 * cr) * scale;
+      turned[2 * pair] = (q0 * cr - q1 * ci) * scale;
+      turned[2 * pair + 1] = (q0 * ci + q1 * cr) * scale;
     }
     __syncthreads();
     float values[(LAT_DIM + LAT_THREADS - 1) / LAT_THREADS];
@@ -2221,39 +2413,43 @@ extern "C" __global__ void __launch_bounds__(LAT_THREADS) latent_prepare(
           const int code = (column[(size_t)d * row_bytes] >> shift) & 3;
           acc = fmaf(qs[d], (float)(code - 1) * h2f(group[(size_t)d * groups]), acc);
         }
-        out[j] = acc;
         values[k] = acc;
         peak = fmaxf(peak, fabsf(acc));
       }
     }
-    if (qa_halves != nullptr) {
-      peak = block_max(peak, slots);
-      const int e = peak > 0.0f ? ilogbf(peak) + 1 : 0;
-      half_t* halves = qa_halves + ((size_t)r * NUM_HEADS + head) * 2 * MMA_QH;
+    if (sweep == nullptr) {
+      float* out = qa + query * QA_STRIDE;
 #pragma unroll
       for (int k = 0; k < (LAT_DIM + LAT_THREADS - 1) / LAT_THREADS; ++k) {
         const int j = tid + k * LAT_THREADS;
-        if (j < LAT_DIM) {
-          const float v = ldexpf(values[k], -e);
-          const half_t hi = f2h(v);
-          halves[j] = hi;
-          halves[MMA_QH + j] = f2h(v - h2f(hi));
-        }
+        if (j < LAT_DIM) out[j] = values[k];
       }
-      float rope_peak = 0.0f;
-      for (int d = tid; d < ROPE_DIM; d += LAT_THREADS) rope_peak = fmaxf(rope_peak, fabsf(out[LAT_DIM + d]));
-      rope_peak = block_max(rope_peak, slots + 32);
-      const int re = rope_peak > 0.0f ? ilogbf(rope_peak) + 1 : 0;
-      for (int d = tid; d < MMA_RDIM; d += LAT_THREADS) {
-        const float v = d < ROPE_DIM ? ldexpf(out[LAT_DIM + d], -re) : 0.0f;
-        const half_t hi = f2h(v);
-        halves[LAT_DIM + d] = hi;
-        halves[MMA_QH + LAT_DIM + d] = f2h(v - h2f(hi));
+      for (int d = tid; d < ROPE_DIM; d += LAT_THREADS) out[LAT_DIM + d] = turned[d];
+      return;
+    }
+    peak = block_max(peak, slots);
+    const int e = peak > 0.0f ? ilogbf(peak) + 1 : 0;
+    signed char* record = sweep + query * SWEEP_RECORD;
+#pragma unroll
+    for (int k = 0; k < (LAT_DIM + LAT_THREADS - 1) / LAT_THREADS; ++k) {
+      const int j = tid + k * LAT_THREADS;
+      if (j < LAT_DIM) {
+        const int fixed = (int)rintf(ldexpf(values[k], -e) * SWEEP_FIXED);
+        const int coarse = (fixed + 64) >> 7;
+        record[j] = (signed char)coarse;
+        record[LAT_DIM + j] = (signed char)(fixed - coarse * 128);
       }
-      if (tid == 0) {
-        qa_exp[((size_t)r * NUM_HEADS + head) * 2] = e;
-        qa_exp[((size_t)r * NUM_HEADS + head) * 2 + 1] = re;
-      }
+    }
+    float rope_peak = 0.0f;
+    for (int d = tid; d < ROPE_DIM; d += LAT_THREADS) rope_peak = fmaxf(rope_peak, fabsf(turned[d]));
+    rope_peak = block_max(rope_peak, slots + 32);
+    const int re = rope_peak > 0.0f ? ilogbf(rope_peak) + 1 : 0;
+    half_t* rope_halves = (half_t*)(record + 2 * LAT_DIM);
+    for (int d = tid; d < ROPE_DIM; d += LAT_THREADS) rope_halves[d] = f2h(ldexpf(turned[d], -re));
+    if (tid == 0) {
+      float* factors = (float*)(record + 2 * LAT_DIM + 2 * ROPE_DIM);
+      factors[0] = ldexpf(1.0f / SWEEP_FIXED, e);
+      factors[1] = ldexpf(1.0f, re);
     }
     return;
   }
@@ -2551,7 +2747,7 @@ extern "C" __global__ void __launch_bounds__(LAT_THREADS) latent_attention(
 #pragma unroll
       for (int h = 0; h < LAT_HEADS; ++h) {
 #pragma unroll
-        for (int c = 0; c < 4; ++c) out[(size_t)h * LAT_RECORD + 2 + quad * 4 + c] = acc[qi][h][c];
+        for (int c = 0; c < 4; ++c) out[(size_t)h * LAT_RECORD + LAT_LEAD + quad * 4 + c] = acc[qi][h][c];
       }
     }
   }
@@ -2566,7 +2762,7 @@ extern "C" __global__ void __launch_bounds__(LAT_THREADS) latent_output(
     const float* __restrict__ partial, int max_splits, const long long* __restrict__ position,
     const u8* __restrict__ packed, const half_t* __restrict__ scales, const float* __restrict__ bias,
     int row_bytes, int groups, float* __restrict__ output, int out_stride, int m,
-    const long long* __restrict__ valid_ptr, const u8* __restrict__ next, int next_bytes) {
+    const long long* __restrict__ valid_ptr, int swept, const u8* __restrict__ next, int next_bytes) {
   __shared__ float merged[LAT_DIM];
   __shared__ float weights[LAT_MAX_SPLITS];
   prefetch_l2(next, next_bytes);
@@ -2575,7 +2771,12 @@ extern "C" __global__ void __launch_bounds__(LAT_THREADS) latent_output(
   if (r >= rows) return;
   const int total = (int)(*position) + r + 1;
   int per, active;
-  latent_split(total, max_splits, per, active);
+  if (swept) {
+    per = sweep_reach((int)(*position) + rows, max_splits);
+    active = (total + per - 1) / per;
+  } else {
+    latent_split(total, max_splits, per, active);
+  }
   const size_t stride = (size_t)NUM_HEADS * LAT_RECORD;
   const float* base = partial + ((size_t)r * max_splits * NUM_HEADS + head) * LAT_RECORD;
   __shared__ float slots[64];
@@ -2602,7 +2803,7 @@ extern "C" __global__ void __launch_bounds__(LAT_THREADS) latent_output(
 #pragma unroll
       for (int k = 0; k < columns; ++k) {
         const int j = tid + k * LAT_THREADS;
-        records[i][k] = j < LAT_DIM ? base[(s + i) * stride + 2 + j] : 0.0f;
+        records[i][k] = j < LAT_DIM ? base[(s + i) * stride + LAT_LEAD + j] : 0.0f;
       }
     }
 #pragma unroll
@@ -2614,7 +2815,7 @@ extern "C" __global__ void __launch_bounds__(LAT_THREADS) latent_output(
   }
   for (; s < active; ++s) {
     const float weight = weights[s];
-    const float* record = base + s * stride + 2;
+    const float* record = base + s * stride + LAT_LEAD;
 #pragma unroll
     for (int k = 0; k < columns; ++k) {
       const int j = tid + k * LAT_THREADS;
@@ -2649,440 +2850,257 @@ extern "C" __global__ void __launch_bounds__(LAT_THREADS) latent_output(
     output[(size_t)r * out_stride + row] = bias ? acc + bias[row] : acc;
   }
 }
-#ifdef LATENT_MMA
-#define MMA_TILE 16
-#define MMA_QROW (MMA_QH + 8)
-#define MMA_TROW (LAT_DIM + 16)
-#define MMA_PROW (MMA_TILE + 8)
-#define MMA_KSTEPS (LAT_DIM / 16)
 
-template <int ROWS, int SPLIT>
-struct MmaShape {
-  static constexpr int heads = NUM_HEADS / SPLIT;
-  static constexpr int keys = heads / ROPE_GROUP;
-  static constexpr int head_rows = ROWS * heads;
-  static constexpr int tiles_n = (head_rows + 7) / 8;
-  static constexpr int padded = tiles_n * 8;
-  static constexpr int warps = tiles_n;
-  static constexpr int threads = warps * 32;
-  static constexpr int tiles_m = LAT_DIM / 16;
-  static constexpr int m_per_warp = (tiles_m + warps - 1) / warps;
-};
-
-template <int ROWS, int SPLIT>
-struct MmaShared {
-  typedef MmaShape<ROWS, SPLIT> S;
-  half_t qhi[S::padded][MMA_QROW];
-  half_t qlo[S::padded][MMA_QROW];
-  __align__(16) signed char tile[MMA_TILE][MMA_TROW];
-#ifdef ROPE_INT8
-  __align__(16) signed char keys[MMA_TILE][S::keys * ROPE_DIM];
-  float key_steps[MMA_TILE][S::keys * ROPE_GROUPS];
-#else
-  __align__(16) half_t keys[MMA_TILE][S::keys * ROPE_DIM];
-#endif
-  half_t phi[S::padded][MMA_PROW];
-  half_t plo[S::padded][MMA_PROW];
-  float steps[MMA_TILE];
-  float rescale[S::padded];
-  int qexp[S::padded][2];
-};
-
-#ifndef MMA_SPLIT_ONE
-#define MMA_SPLIT_ONE 1
-#endif
-#ifndef MMA_SPLIT_TWO
-#define MMA_SPLIT_TWO 2
-#endif
-
-extern "C" __global__ void latent_mma_shared(int* out) {
-  if (threadIdx.x == 0) {
-    out[0] = (int)sizeof(MmaShared<1, MMA_SPLIT_ONE>);
-    out[1] = (int)sizeof(MmaShared<2, MMA_SPLIT_TWO>);
-  }
-}
-
-__device__ __forceinline__ void mma16816(float* d, const unsigned int* a, unsigned int b0, unsigned int b1) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-
-__device__ __forceinline__ unsigned int codes_to_half2(unsigned int two_bytes) {
-  const unsigned int bits = __byte_perm(two_bytes ^ 0x8080u, 0x64646464u, 0x5140);
+#if defined(TENSOR_CORES) && LAT_DIM % 64 == 0 && ROPE_DIM == 32
+__device__ __forceinline__ unsigned int flipped_half2(unsigned int flipped, unsigned int selector) {
+  const unsigned int bits = __byte_perm(flipped, 0x64646464u, selector);
   unsigned int out;
   asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(out) : "r"(bits), "r"(0x64806480u));
   return out;
 }
 
-__device__ __forceinline__ unsigned int code_pair(const signed char* first, const signed char* second) {
-  return (unsigned int)(unsigned char)*first | ((unsigned int)(unsigned char)*second << 8);
+__device__ __forceinline__ unsigned int half2_scaled(unsigned int pair, half_t factor) {
+  const unsigned int both = (unsigned int)factor * 0x10001u;
+  unsigned int out;
+  asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(out) : "r"(pair), "r"(both));
+  return out;
 }
 
-__device__ __forceinline__ void split_half(float x, half_t& hi, half_t& lo) {
-  hi = f2h(x);
-  lo = f2h(x - h2f(hi));
+__device__ __forceinline__ unsigned int half_pair(float first, float second) {
+  return (unsigned int)f2h(first) | ((unsigned int)f2h(second) << 16);
 }
 
-template <int ROWS, int SPLIT>
-__device__ __forceinline__ void latent_attention_mma_body(
-    const float* __restrict__ qa, const half_t* __restrict__ qa_halves, const int* __restrict__ qa_exp,
-    const long long* __restrict__ position, const long long* __restrict__ cache, float* __restrict__ partial,
-    int max_splits, int m, const long long* __restrict__ valid_ptr, const u8* __restrict__ next, int next_bytes) {
-  typedef MmaShape<ROWS, SPLIT> S;
-  extern __shared__ __align__(16) unsigned char mma_raw[];
-  MmaShared<ROWS, SPLIT>& sh = *reinterpret_cast<MmaShared<ROWS, SPLIT>*>(mma_raw);
+extern "C" __global__ void __launch_bounds__(SWEEP_WARPS * 32) latent_attention_sweep(
+    const signed char* __restrict__ queries, const long long* __restrict__ position,
+    const long long* __restrict__ cache, float* __restrict__ partial, int max_splits, int m,
+    const long long* __restrict__ valid_ptr, const u8* __restrict__ next, int next_bytes) {
+  __shared__ __align__(16) unsigned int weights[16][SWEEP_SPAN / 2];
+  __shared__ __align__(16) signed char query[2][16][LAT_DIM];
+  __shared__ float tops[SWEEP_WARPS][17];
+  __shared__ float sums[SWEEP_WARPS][16];
   prefetch_l2(next, next_bytes);
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int gid = lane >> 2, tig = lane & 3;
-  const int row0 = blockIdx.y * ROWS;
-  const int rows = valid_ptr ? min((int)(*valid_ptr), m) : m;
-  const int split = blockIdx.x / SPLIT;
-  const int head0 = (blockIdx.x - split * SPLIT) * S::heads;
-  int begin[ROWS], end[ROWS];
-  int lo = 0x7fffffff, hi = 0;
-#pragma unroll
-  for (int k = 0; k < ROWS; ++k) {
-    begin[k] = 0;
-    end[k] = 0;
-    if (row0 + k < rows) {
-      const int total = (int)(*position) + row0 + k + 1;
-      int per, active;
-      latent_split(total, max_splits, per, active);
-      if (split < active) {
-        begin[k] = split * per * LAT_TILE;
-        end[k] = min(begin[k] + per * LAT_TILE, total);
-        lo = min(lo, begin[k]);
-        hi = max(hi, end[k]);
-      }
-    }
-  }
+  const int head = blockIdx.x / (TILE / 16), row0 = (blockIdx.x % (TILE / 16)) * 16, split = blockIdx.y;
+  const int rows = min((int)(*valid_ptr), m);
+  if (row0 >= rows) return;
+  const int before = (int)(*position);
+  const int reach = sweep_reach(before + rows, max_splits);
+  const int lo = split * reach, hi = min(lo + reach, before + min(row0 + 16, rows));
   if (lo >= hi) return;
-  const int begin0 = begin[0], end0 = end[0], begin1 = begin[ROWS - 1], end1 = end[ROWS - 1];
+  int end[2];
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    const int r = row0 + gid + 8 * half;
+    end[half] = r < rows ? min(lo + reach, before + r + 1) : 0;
+  }
   LATENT_FROM_TABLE(cache);
-#pragma unroll 8
-  for (int i = tid; i < S::padded * 2 * (MMA_QH / 8); i += S::threads) {
-    const int hr = i / (2 * (MMA_QH / 8)), rest = i - hr * 2 * (MMA_QH / 8);
-    const int part = rest / (MMA_QH / 8), v = rest - part * (MMA_QH / 8);
-    const bool real = hr < S::head_rows && (hr / S::heads == 0 ? end0 : end1) > 0;
-    const size_t slot = (size_t)(row0 + hr / S::heads) * NUM_HEADS + head0 + hr % S::heads;
-    const uint4 w = real ? __ldg((const uint4*)(qa_halves + slot * 2 * MMA_QH + part * MMA_QH) + v) : make_uint4(0u, 0u, 0u, 0u);
-    *(uint4*)&(part == 0 ? sh.qhi : sh.qlo)[hr][v * 8] = w;
+  for (int i = tid; i < 2 * 16 * (LAT_DIM / 16); i += blockDim.x) {
+    const int part = i / (16 * (LAT_DIM / 16)), rest = i - part * 16 * (LAT_DIM / 16);
+    const int r = rest / (LAT_DIM / 16), v = rest - r * (LAT_DIM / 16);
+    const size_t slot = (size_t)(row0 + r < rows ? row0 + r : row0) * NUM_HEADS + head;
+    ((uint4*)query[part][r])[v] = __ldg((const uint4*)(queries + slot * SWEEP_RECORD + part * LAT_DIM) + v);
   }
-  for (int i = tid; i < S::padded * 2; i += S::threads) {
-    const int hr = i >> 1;
-    const bool real = hr < S::head_rows && (hr / S::heads == 0 ? end0 : end1) > 0;
-    sh.qexp[hr][i & 1] = real ? qa_exp[((size_t)(row0 + hr / S::heads) * NUM_HEADS + head0 + hr % S::heads) * 2 + (i & 1)] : 0;
-  }
-  __syncthreads();
-  unsigned int warp_keys = 0u;
-  for (int k = 0; k < 8; ++k) {
-    const int hr = warp * 8 + k;
-    if (hr < S::head_rows) warp_keys |= 1u << ((hr % S::heads) / ROPE_GROUP);
-  }
-  const int h0 = warp * 8 + 2 * tig;
-  int my_row[2], my_exp[2];
-  float run_max[2], run_sum[2];
-  int peak_exp[2] = {0, 0};
-  int my_rope_exp[2];
+  unsigned int rope_query[2][4];
+  float factor[2], rope_factor[2];
 #pragma unroll
-  for (int k = 0; k < 2; ++k) {
-    my_row[k] = min((h0 + k) / S::heads, ROWS - 1);
-    my_exp[k] = sh.qexp[h0 + k][0];
-    my_rope_exp[k] = sh.qexp[h0 + k][1];
-    run_max[k] = NEG_INF;
-    run_sum[k] = 0.0f;
-  }
-  const bool real0 = h0 < S::head_rows, real1 = h0 + 1 < S::head_rows;
-  float acc[S::m_per_warp][S::tiles_n][4];
+  for (int half = 0; half < 2; ++half) {
+    const int r = row0 + gid + 8 * half;
+    const signed char* record = queries + ((size_t)(r < rows ? r : row0) * NUM_HEADS + head) * SWEEP_RECORD + 2 * LAT_DIM;
 #pragma unroll
-  for (int i = 0; i < S::m_per_warp; ++i) {
-#pragma unroll
-    for (int n = 0; n < S::tiles_n; ++n) {
-#pragma unroll
-      for (int c = 0; c < 4; ++c) acc[i][n][c] = 0.0f;
-    }
-  }
-  const int key0 = head0 / ROPE_GROUP;
-  constexpr int code_loads = (MMA_TILE * LAT_CHUNKS + S::threads - 1) / S::threads;
-#ifdef ROPE_INT8
-  constexpr int key_words = S::keys * ROPE_DIM / 16;
-  constexpr bool key_vectors = true;
-  constexpr int word_steps = ROPE_QG >= 16 ? 1 : 16 / ROPE_QG;
-#else
-  constexpr int key_words = S::keys * ROPE_DIM / 8;
-  constexpr bool key_vectors = (S::keys * ROPE_DIM) % 8 == 0;
-#endif
-  constexpr int key_loads = key_vectors ? (MMA_TILE * key_words + S::threads - 1) / S::threads : 1;
-  uint4 codes_ahead[code_loads];
-  uint4 keys_ahead[key_loads];
-#ifdef ROPE_INT8
-  half_t key_steps_ahead[key_loads][word_steps];
-#endif
-  float step_ahead = 0.0f;
-  auto fetch = [&](int from) {
-#pragma unroll
-    for (int k = 0; k < code_loads; ++k) {
-      const int i = tid + k * S::threads;
-      const int t = i / LAT_CHUNKS, u = i - t * LAT_CHUNKS;
-      const int j = from + t;
-      codes_ahead[k] = i < MMA_TILE * LAT_CHUNKS && j < hi ? __ldg((const uint4*)(lat_cache + (size_t)j * LAT_DIM) + u)
-                                                            : make_uint4(0u, 0u, 0u, 0u);
-    }
-    if (key_vectors) {
-#pragma unroll
-      for (int k = 0; k < key_loads; ++k) {
-        const int i = tid + k * S::threads;
-        const int t = i / key_words, v = i - t * key_words;
-        const int j = from + t;
-        keys_ahead[k] = i < MMA_TILE * key_words && j < hi
-                            ? __ldg((const uint4*)(key_cache + ((size_t)j * ROPE_KEYS + key0) * ROPE_DIM) + v)
-                            : make_uint4(0u, 0u, 0u, 0u);
-#ifdef ROPE_INT8
-        const size_t first = (size_t)j * ROPE_KEYS * ROPE_GROUPS + (key0 * ROPE_DIM + v * 16) / ROPE_QG;
-#pragma unroll
-        for (int g = 0; g < word_steps; ++g) {
-          key_steps_ahead[k][g] = i < MMA_TILE * key_words && j < hi ? key_steps[first + g] : (half_t)0;
-        }
-#endif
-      }
-    }
-    step_ahead = tid < MMA_TILE && from + tid < hi ? step_cache[from + tid] : 0.0f;
-  };
-  fetch(lo);
-  for (int start = lo; start < hi; start += MMA_TILE) {
-#pragma unroll
-    for (int k = 0; k < code_loads; ++k) {
-      const int i = tid + k * S::threads;
-      if (i < MMA_TILE * LAT_CHUNKS) *(uint4*)&sh.tile[i / LAT_CHUNKS][(i % LAT_CHUNKS) * 16] = codes_ahead[k];
-    }
-#ifdef ROPE_INT8
-#pragma unroll
-    for (int k = 0; k < key_loads; ++k) {
-      const int i = tid + k * S::threads;
-      if (i < MMA_TILE * key_words) {
-        const int t = i / key_words, v = i - t * key_words;
-        *(uint4*)&sh.keys[t][v * 16] = keys_ahead[k];
-        if ((v * 16) % ROPE_QG == 0) {
-#pragma unroll
-          for (int g = 0; g < word_steps; ++g) sh.key_steps[t][(v * 16) / ROPE_QG + g] = h2f(key_steps_ahead[k][g]);
-        }
-      }
-    }
-#else
-    if (key_vectors) {
-#pragma unroll
-      for (int k = 0; k < key_loads; ++k) {
-        const int i = tid + k * S::threads;
-        if (i < MMA_TILE * key_words) *(uint4*)&sh.keys[i / key_words][(i % key_words) * 8] = keys_ahead[k];
-      }
-    } else {
-      for (int i = tid; i < MMA_TILE * S::keys * ROPE_DIM; i += S::threads) {
-        const int t = i / (S::keys * ROPE_DIM), d = i - t * (S::keys * ROPE_DIM);
-        const int j = start + t;
-        sh.keys[t][d] = j < hi ? key_cache[((size_t)j * ROPE_KEYS + key0) * ROPE_DIM + d] : (half_t)0;
-      }
-    }
-#endif
-    if (tid < MMA_TILE) sh.steps[tid] = step_ahead;
-    __syncthreads();
-    if (start + MMA_TILE < hi) fetch(start + MMA_TILE);
-    float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    const int hb = warp * 8 + gid;
-#pragma unroll 4
-    for (int ks = 0; ks < MMA_KSTEPS; ++ks) {
-      const int k0 = ks * 16 + 2 * tig;
-      unsigned int a[4];
-      a[0] = codes_to_half2(*(const unsigned short*)&sh.tile[gid][k0]);
-      a[1] = codes_to_half2(*(const unsigned short*)&sh.tile[gid + 8][k0]);
-      a[2] = codes_to_half2(*(const unsigned short*)&sh.tile[gid][k0 + 8]);
-      a[3] = codes_to_half2(*(const unsigned short*)&sh.tile[gid + 8][k0 + 8]);
-      mma16816(part, a, *(const unsigned int*)&sh.qhi[hb][k0], *(const unsigned int*)&sh.qhi[hb][k0 + 8]);
-      mma16816(part, a, *(const unsigned int*)&sh.qlo[hb][k0], *(const unsigned int*)&sh.qlo[hb][k0 + 8]);
-    }
-    float rope_part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    const int my_key = (hb % S::heads) / ROPE_GROUP;
-#ifdef ROPE_INT8
-    for (int g = 0; g < S::keys; ++g) {
-      if (!(warp_keys & (1u << g))) continue;
-#pragma unroll
-      for (int kd = 0; kd < ROPE_DIM / 16; ++kd) {
-        const int d0 = kd * 16 + 2 * tig;
-        const int c0 = g * ROPE_DIM + d0;
-        const unsigned int a0 = codes_to_half2(*(const unsigned short*)&sh.keys[gid][c0]);
-        const unsigned int a1 = codes_to_half2(*(const unsigned short*)&sh.keys[gid + 8][c0]);
-        const unsigned int a2 = codes_to_half2(*(const unsigned short*)&sh.keys[gid][c0 + 8]);
-        const unsigned int a3 = codes_to_half2(*(const unsigned short*)&sh.keys[gid + 8][c0 + 8]);
-        const bool mine = hb < S::head_rows && my_key == g;
-        const int q0 = LAT_DIM + d0;
-        const unsigned int bh0 = mine ? *(const unsigned int*)&sh.qhi[hb][q0] : 0u;
-        const unsigned int bh1 = mine ? *(const unsigned int*)&sh.qhi[hb][q0 + 8] : 0u;
-        const unsigned int bl0 = mine ? *(const unsigned int*)&sh.qlo[hb][q0] : 0u;
-        const unsigned int bl1 = mine ? *(const unsigned int*)&sh.qlo[hb][q0 + 8] : 0u;
-        const int group = (g * ROPE_DIM + kd * 16) / ROPE_QG;
-        if (ROPE_QG >= 16) {
-          const unsigned int a[4] = {a0, a1, a2, a3};
-          float part16[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-          mma16816(part16, a, bh0, bh1);
-          mma16816(part16, a, bl0, bl1);
-          const float top = sh.key_steps[gid][group], bottom = sh.key_steps[gid + 8][group];
-          rope_part[0] = fmaf(part16[0], top, rope_part[0]);
-          rope_part[1] = fmaf(part16[1], top, rope_part[1]);
-          rope_part[2] = fmaf(part16[2], bottom, rope_part[2]);
-          rope_part[3] = fmaf(part16[3], bottom, rope_part[3]);
-        } else {
-          const unsigned int first[4] = {a0, a1, 0u, 0u};
-          const unsigned int second[4] = {0u, 0u, a2, a3};
-          float pa[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-          float pb[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-          mma16816(pa, first, bh0, bh1);
-          mma16816(pa, first, bl0, bl1);
-          mma16816(pb, second, bh0, bh1);
-          mma16816(pb, second, bl0, bl1);
-          const float ta = sh.key_steps[gid][group], tb = sh.key_steps[gid][group + 1];
-          const float ba = sh.key_steps[gid + 8][group], bb = sh.key_steps[gid + 8][group + 1];
-          rope_part[0] = fmaf(pb[0], tb, fmaf(pa[0], ta, rope_part[0]));
-          rope_part[1] = fmaf(pb[1], tb, fmaf(pa[1], ta, rope_part[1]));
-          rope_part[2] = fmaf(pb[2], bb, fmaf(pa[2], ba, rope_part[2]));
-          rope_part[3] = fmaf(pb[3], bb, fmaf(pa[3], ba, rope_part[3]));
-        }
-      }
-    }
-#else
-    for (int g = 0; g < S::keys; ++g) {
-      if (!(warp_keys & (1u << g))) continue;
-#pragma unroll
-      for (int kd = 0; kd < MMA_RDIM / 16; ++kd) {
-        const int d0 = kd * 16 + 2 * tig;
-        unsigned int a[4];
-        a[0] = d0 < ROPE_DIM ? *(const unsigned int*)&sh.keys[gid][g * ROPE_DIM + d0] : 0u;
-        a[1] = d0 < ROPE_DIM ? *(const unsigned int*)&sh.keys[gid + 8][g * ROPE_DIM + d0] : 0u;
-        a[2] = d0 + 8 < ROPE_DIM ? *(const unsigned int*)&sh.keys[gid][g * ROPE_DIM + d0 + 8] : 0u;
-        a[3] = d0 + 8 < ROPE_DIM ? *(const unsigned int*)&sh.keys[gid + 8][g * ROPE_DIM + d0 + 8] : 0u;
-        const bool mine = hb < S::head_rows && my_key == g;
-        const int q0 = LAT_DIM + d0;
-        mma16816(rope_part, a, mine ? *(const unsigned int*)&sh.qhi[hb][q0] : 0u,
-                 mine ? *(const unsigned int*)&sh.qhi[hb][q0 + 8] : 0u);
-        mma16816(rope_part, a, mine ? *(const unsigned int*)&sh.qlo[hb][q0] : 0u,
-                 mine ? *(const unsigned int*)&sh.qlo[hb][q0 + 8] : 0u);
-      }
-    }
-#endif
-#pragma unroll
-    for (int k = 0; k < 2; ++k) {
-      const bool real = k == 0 ? real0 : real1;
-      const int row = my_row[k];
-      float s[2];
-      float w[2];
-#pragma unroll
-      for (int half = 0; half < 2; ++half) {
-        const int t = gid + half * 8;
-        const int j = start + t;
-        const bool valid = real && j >= (row == 0 ? begin0 : begin1) && j < (row == 0 ? end0 : end1);
-        s[half] = valid ? fmaf(ldexpf(part[half * 2 + k], my_exp[k]), sh.steps[t], ldexpf(rope_part[half * 2 + k], my_rope_exp[k]))
-                        : NEG_INF;
-      }
-      float tile_max = fmaxf(s[0], s[1]);
-      tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffu, tile_max, 4));
-      tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffu, tile_max, 8));
-      tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffu, tile_max, 16));
-      const float peak = fmaxf(run_max[k], tile_max);
-      const float p0 = s[0] == NEG_INF ? 0.0f : expf(s[0] - peak);
-      const float p1 = s[1] == NEG_INF ? 0.0f : expf(s[1] - peak);
-      float tile_sum = p0 + p1;
-      tile_sum += __shfl_xor_sync(0xffffffffu, tile_sum, 4);
-      tile_sum += __shfl_xor_sync(0xffffffffu, tile_sum, 8);
-      tile_sum += __shfl_xor_sync(0xffffffffu, tile_sum, 16);
-      const float corr = run_max[k] == NEG_INF ? 0.0f : expf(run_max[k] - peak);
-      run_sum[k] = fmaf(run_sum[k], corr, tile_sum);
-      run_max[k] = peak;
-      w[0] = p0 * sh.steps[gid];
-      w[1] = p1 * sh.steps[gid + 8];
-      float top = fmaxf(w[0], w[1]);
-      top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 4));
-      top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 8));
-      top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 16));
-      const int previous = peak_exp[k];
-      if (top > 0.0f) peak_exp[k] = ilogbf(top) + 1;
-      const int hr = h0 + k;
-      split_half(ldexpf(w[0], -peak_exp[k]), sh.phi[hr][gid], sh.plo[hr][gid]);
-      split_half(ldexpf(w[1], -peak_exp[k]), sh.phi[hr][gid + 8], sh.plo[hr][gid + 8]);
-      if (gid == 0) sh.rescale[hr] = ldexpf(corr, previous - peak_exp[k]);
-    }
-    __syncthreads();
-#pragma unroll
-    for (int i = 0; i < S::m_per_warp; ++i) {
-      const int mt = warp * S::m_per_warp + i;
-      if (mt < S::tiles_m) {
-        const int j0 = mt * 16 + gid;
-        unsigned int a[4];
-        a[0] = codes_to_half2(code_pair(&sh.tile[2 * tig][j0], &sh.tile[2 * tig + 1][j0]));
-        a[1] = codes_to_half2(code_pair(&sh.tile[2 * tig][j0 + 8], &sh.tile[2 * tig + 1][j0 + 8]));
-        a[2] = codes_to_half2(code_pair(&sh.tile[2 * tig + 8][j0], &sh.tile[2 * tig + 9][j0]));
-        a[3] = codes_to_half2(code_pair(&sh.tile[2 * tig + 8][j0 + 8], &sh.tile[2 * tig + 9][j0 + 8]));
-#pragma unroll
-        for (int n = 0; n < S::tiles_n; ++n) {
-          const float r0 = sh.rescale[n * 8 + 2 * tig], r1 = sh.rescale[n * 8 + 2 * tig + 1];
-          acc[i][n][0] *= r0;
-          acc[i][n][1] *= r1;
-          acc[i][n][2] *= r0;
-          acc[i][n][3] *= r1;
-          const int pb = n * 8 + gid;
-          mma16816(acc[i][n], a, *(const unsigned int*)&sh.phi[pb][2 * tig], *(const unsigned int*)&sh.phi[pb][2 * tig + 8]);
-          mma16816(acc[i][n], a, *(const unsigned int*)&sh.plo[pb][2 * tig], *(const unsigned int*)&sh.plo[pb][2 * tig + 8]);
-        }
-      }
-    }
-    __syncthreads();
-  }
-#pragma unroll
-  for (int k = 0; k < 2; ++k) {
-    if (gid == 0) sh.rescale[h0 + k] = ldexpf(1.0f, peak_exp[k]);
+    for (int g = 0; g < 4; ++g) rope_query[half][g] = __ldg((const unsigned int*)record + g * 4 + tig);
+    factor[half] = __ldg((const float*)(record + 2 * ROPE_DIM));
+    rope_factor[half] = __ldg((const float*)(record + 2 * ROPE_DIM) + 1);
   }
   __syncthreads();
+  const int key = head / ROPE_GROUP;
+  float run_max[2] = {NEG_INF, NEG_INF}, run_sum[2] = {0.0f, 0.0f};
+  int weight_exp = 0;
+  float acc[8][4];
 #pragma unroll
-  for (int i = 0; i < S::m_per_warp; ++i) {
-    const int mt = warp * S::m_per_warp + i;
-    if (mt < S::tiles_m) {
+  for (int n = 0; n < 8; ++n) {
 #pragma unroll
-      for (int n = 0; n < S::tiles_n; ++n) {
+    for (int c = 0; c < 4; ++c) acc[n][c] = 0.0f;
+  }
+  for (int start = lo; start < hi; start += SWEEP_SPAN) {
+    const int mine = start + warp * 64;
+    float score[8][4];
+    float step_top = 0.0f;
+    if (mine < hi) {
+      int high[8][4], low[8][4];
+#pragma unroll
+      for (int g = 0; g < 8; ++g) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) high[g][c] = low[g][c] = 0;
+      }
+#pragma unroll 1
+      for (int d = tig * 8; d < LAT_DIM; d += 32) {
+        uint2 codes[8];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+          const int p = mine + g * 8 + gid;
+          codes[g] = p < hi ? __ldg((const uint2*)(lat_cache + (size_t)p * LAT_DIM + d)) : make_uint2(0u, 0u);
+        }
+        const int2 hu = *(const int2*)&query[0][gid][d], hl = *(const int2*)&query[0][gid + 8][d];
+        const int2 lu = *(const int2*)&query[1][gid][d], ll = *(const int2*)&query[1][gid + 8][d];
+        const int coarse[4] = {hu.x, hl.x, hu.y, hl.y};
+        const int fine[4] = {lu.x, ll.x, lu.y, ll.y};
+#pragma unroll
+        for (int g = 0; g < 8; ++g) mma_s8(high[g], coarse, (int)codes[g].x, (int)codes[g].y);
+#pragma unroll
+        for (int g = 0; g < 8; ++g) mma_s8(low[g], fine, (int)codes[g].x, (int)codes[g].y);
+      }
+#pragma unroll
+      for (int g = 0; g < 8; ++g) {
+        const int source = mine + g * 8 + gid;
+        float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+          const unsigned int a[4] = {rope_query[0][2 * k], rope_query[1][2 * k], rope_query[0][2 * k + 1], rope_query[1][2 * k + 1]};
+          const size_t place = ((size_t)source * ROPE_KEYS + key) * ROPE_DIM + k * 16 + 2 * tig;
+          unsigned int b0 = 0u, b1 = 0u;
+          if (source < hi) {
+#ifdef ROPE_INT8
+            const half_t* steps = key_steps + ((size_t)source * ROPE_KEYS + key) * ROPE_GROUPS;
+            const unsigned int first = *(const unsigned short*)(key_cache + place) ^ 0x8080u;
+            const unsigned int second = *(const unsigned short*)(key_cache + place + 8) ^ 0x8080u;
+            b0 = half2_scaled(flipped_half2(first, 0x5140), steps[(k * 16) / ROPE_QG]);
+            b1 = half2_scaled(flipped_half2(second, 0x5140), steps[(k * 16 + 8) / ROPE_QG]);
+#else
+            b0 = *(const unsigned int*)(key_cache + place);
+            b1 = *(const unsigned int*)(key_cache + place + 8);
+#endif
+          }
+          mma_f16(part, a, b0, b1);
+        }
+        const int p = mine + g * 8 + 2 * tig;
+        const float2 step = p < hi ? __ldg((const float2*)(step_cache + p)) : make_float2(0.0f, 0.0f);
+        step_top = fmaxf(step_top, fmaxf(step.x, p + 1 < hi ? step.y : 0.0f));
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
-          const int hr = n * 8 + 2 * tig + (c & 1);
-          const int row = hr / S::heads;
-          if (hr < S::head_rows && (row == 0 ? end0 : end1) > 0) {
-            float* out = partial + (((size_t)(row0 + row) * max_splits + split) * NUM_HEADS + head0 + hr % S::heads) * LAT_RECORD;
-            out[2 + mt * 16 + gid + (c >> 1) * 8] = acc[i][n][c] * sh.rescale[hr];
-          }
+          const int half = c >> 1, j = p + (c & 1);
+          const float latent = (float)(high[g][c] * 128 + low[g][c]) * (factor[half] * ((c & 1) ? step.y : step.x));
+          score[g][c] = j < end[half] ? fmaf(part[c], rope_factor[half], latent) : NEG_INF;
+        }
+      }
+    } else {
+#pragma unroll
+      for (int g = 0; g < 8; ++g) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) score[g][c] = NEG_INF;
+      }
+    }
+    float top[2] = {NEG_INF, NEG_INF};
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+      top[0] = fmaxf(top[0], fmaxf(score[g][0], score[g][1]));
+      top[1] = fmaxf(top[1], fmaxf(score[g][2], score[g][3]));
+    }
+#pragma unroll
+    for (int hop = 1; hop < 4; hop <<= 1) {
+      top[0] = fmaxf(top[0], __shfl_xor_sync(0xffffffffu, top[0], hop));
+      top[1] = fmaxf(top[1], __shfl_xor_sync(0xffffffffu, top[1], hop));
+      step_top = fmaxf(step_top, __shfl_xor_sync(0xffffffffu, step_top, hop));
+    }
+    if (tig == 0) {
+      tops[warp][gid] = top[0];
+      tops[warp][gid + 8] = top[1];
+      if (gid == 0) tops[warp][16] = step_top;
+    }
+    __syncthreads();
+    float peak[2] = {run_max[0], run_max[1]};
+#pragma unroll
+    for (int w = 0; w < SWEEP_WARPS; ++w) {
+      peak[0] = fmaxf(peak[0], tops[w][gid]);
+      peak[1] = fmaxf(peak[1], tops[w][gid + 8]);
+      step_top = fmaxf(step_top, tops[w][16]);
+    }
+    const int previous = weight_exp;
+    if (step_top > 0.0f) weight_exp = ilogbf(step_top) + 1;
+    const float shrink = ldexpf(1.0f, -weight_exp);
+    float total[2] = {0.0f, 0.0f};
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+      const int p = mine + g * 8 + 2 * tig;
+      const float2 step = p < hi ? __ldg((const float2*)(step_cache + p)) : make_float2(0.0f, 0.0f);
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const float s0 = score[g][half * 2], s1 = score[g][half * 2 + 1];
+        const float p0 = s0 == NEG_INF ? 0.0f : expf(s0 - peak[half]), p1 = s1 == NEG_INF ? 0.0f : expf(s1 - peak[half]);
+        total[half] += p0 + p1;
+        weights[gid + 8 * half][warp * 32 + g * 4 + tig] = half_pair(p0 * step.x * shrink, p1 * step.y * shrink);
+      }
+    }
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      total[half] += __shfl_xor_sync(0xffffffffu, total[half], 1);
+      total[half] += __shfl_xor_sync(0xffffffffu, total[half], 2);
+      if (tig == 0) sums[warp][gid + 8 * half] = total[half];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      const float kept = run_max[half] == NEG_INF ? 0.0f : expf(run_max[half] - peak[half]);
+      float added = 0.0f;
+#pragma unroll
+      for (int w = 0; w < SWEEP_WARPS; ++w) added += sums[w][gid + 8 * half];
+      run_sum[half] = fmaf(run_sum[half], kept, added);
+      run_max[half] = peak[half];
+      const float scale = ldexpf(kept, previous - weight_exp);
+#pragma unroll
+      for (int n = 0; n < 8; ++n) {
+        acc[n][2 * half] *= scale;
+        acc[n][2 * half + 1] *= scale;
+      }
+    }
+    const int column = warp * 64 + gid * 8;
+#pragma unroll 1
+    for (int q = 0; q < SWEEP_SPAN / 16; ++q) {
+      const int p = start + q * 16 + 2 * tig;
+      if (start + q * 16 >= hi) break;
+      const unsigned int a[4] = {weights[gid][q * 8 + tig], weights[gid + 8][q * 8 + tig], weights[gid][q * 8 + tig + 4],
+                                 weights[gid + 8][q * 8 + tig + 4]};
+      uint2 lines[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int j = p + (i & 1) + (i >> 1) * 8;
+        lines[i] = j < hi ? __ldg((const uint2*)(lat_cache + (size_t)j * LAT_DIM + column)) : make_uint2(0u, 0u);
+      }
+#pragma unroll
+      for (int w = 0; w < 2; ++w) {
+        const unsigned int x0 = w ? lines[0].y : lines[0].x, x1 = w ? lines[1].y : lines[1].x;
+        const unsigned int y0 = w ? lines[2].y : lines[2].x, y1 = w ? lines[3].y : lines[3].x;
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+          const unsigned int order = n < 2 ? 0x5140 : 0x7362, selector = (n & 1) ? 0x5342 : 0x5140;
+          const unsigned int b0 = flipped_half2(__byte_perm(x0, x1, order) ^ 0x80808080u, selector);
+          const unsigned int b1 = flipped_half2(__byte_perm(y0, y1, order) ^ 0x80808080u, selector);
+          mma_f16(acc[w * 4 + n], a, b0, b1);
         }
       }
     }
+    __syncthreads();
   }
 #pragma unroll
-  for (int k = 0; k < 2; ++k) {
-    const int hr = h0 + k;
-    if (gid == 0 && hr < S::head_rows && (my_row[k] == 0 ? end0 : end1) > 0) {
-      float* out = partial + (((size_t)(row0 + my_row[k]) * max_splits + split) * NUM_HEADS + head0 + hr % S::heads) * LAT_RECORD;
-      out[0] = run_max[k];
-      out[1] = run_sum[k];
+  for (int half = 0; half < 2; ++half) {
+    if (end[half] > lo) {
+      float* record = partial + (((size_t)(row0 + gid + 8 * half) * max_splits + split) * NUM_HEADS + head) * LAT_RECORD;
+      const float scale = ldexpf(1.0f, weight_exp);
+#pragma unroll
+      for (int c = 0; c < 2; ++c) {
+        float4* values = (float4*)(record + LAT_LEAD + warp * 64 + (2 * tig + c) * 8);
+#pragma unroll
+        for (int n = 0; n < 8; n += 4) {
+          const int k = 2 * half + c;
+          values[n / 4] = make_float4(acc[n][k] * scale, acc[n + 1][k] * scale, acc[n + 2][k] * scale, acc[n + 3][k] * scale);
+        }
+      }
+      if (warp == 0 && tig == 0) {
+        record[0] = run_max[half];
+        record[1] = run_sum[half];
+      }
     }
   }
-}
-
-#define MMA_ARGS                                                                                         \
-  const float* __restrict__ qa, const half_t* __restrict__ qa_halves, const int* __restrict__ qa_exp,    \
-      const long long* __restrict__ position, const long long* __restrict__ cache,                       \
-      float* __restrict__ partial, int max_splits, int m, const long long* __restrict__ valid_ptr,       \
-      const u8* __restrict__ next, int next_bytes
-#define MMA_PASS qa, qa_halves, qa_exp, position, cache, partial, max_splits, m, valid_ptr, next, next_bytes
-
-extern "C" __global__ void __launch_bounds__(MmaShape<1, MMA_SPLIT_ONE>::threads) latent_attention_mma(MMA_ARGS) {
-  latent_attention_mma_body<1, MMA_SPLIT_ONE>(MMA_PASS);
-}
-
-extern "C" __global__ void __launch_bounds__(MmaShape<2, MMA_SPLIT_TWO>::threads) latent_attention_mma_pair(MMA_ARGS) {
-  latent_attention_mma_body<2, MMA_SPLIT_TWO>(MMA_PASS);
 }
 #endif
 #endif

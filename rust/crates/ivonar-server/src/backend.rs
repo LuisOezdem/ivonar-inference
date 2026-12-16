@@ -33,6 +33,9 @@ pub trait Backend: Send + Sync {
         toolbox: Option<&Toolbox>,
         on_event: &mut dyn FnMut(RunEvent) -> bool,
     ) -> Result<RunResult>;
+    fn aside(&self, messages: &[ChatMessage], settings: &Settings, toolbox: Option<&Toolbox>) -> Result<String> {
+        self.run(messages, settings, toolbox, &mut |_| true).map(|run| run.result.text)
+    }
     fn benchmark(&self, prompt: &str, tokens: usize, system: Option<&str>) -> Result<Vec<String>> {
         let _ = (prompt, tokens, system);
         anyhow::bail!("the engine has no decoder to benchmark")

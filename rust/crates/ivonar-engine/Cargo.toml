@@ -11,3 +11,6 @@ serde_json.workspace = true
 ivonar-model = { path = "../ivonar-model" }
 ivonar-cpu = { path = "../ivonar-cpu" }
 ivonar-cuda = { path = "../ivonar-cuda" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

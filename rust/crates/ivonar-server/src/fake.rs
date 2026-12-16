@@ -204,7 +204,7 @@ impl Backend for FakeEngine {
     fn stream(&self, messages: &[ChatMessage], settings: &Settings, _forbid_tool_calls: bool, on_delta: &mut dyn FnMut(&str) -> bool) -> Result<GenerationResult> {
         self.generate(messages, settings, &[], "", false, &mut |event| match event {
             StreamEvent::Text(delta) => on_delta(delta),
-            StreamEvent::Reading { .. } => true,
+            StreamEvent::Reading { .. } => on_delta(""),
         })
     }
 

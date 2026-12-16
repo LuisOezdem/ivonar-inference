@@ -122,10 +122,11 @@ jobs:
         run: |
           BINARY=target/${{ matrix.target }}/release/ivonar
           [ -f "$BINARY" ] || BINARY="$BINARY.exe"
-          COUNT=$(grep -a -c "\.target sm_" "$BINARY" || true)
-          echo "PTX modules in the binary: $COUNT"
-          echo "::notice title=embedded::$COUNT PTX modules in $BINARY"
-          test "$COUNT" -gt 0
+          WANTED=$(($(wc -l < "$IVONAR_PTX_DIR/index.tsv") - 1))
+          COUNT=$(grep -a -o "HEAD_DIM=" "$BINARY" | wc -l)
+          echo "PTX modules in the binary: $COUNT of $WANTED"
+          echo "::notice title=embedded::$COUNT of $WANTED PTX modules in $BINARY"
+          test "$WANTED" -gt 0 && test "$COUNT" -ge "$WANTED"
 
       - name: Package (Unix)
         if: runner.os != 'Windows'

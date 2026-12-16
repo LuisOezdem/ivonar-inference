@@ -9,16 +9,18 @@ use crate::store::{is_unknown, ChatStore, StoredMessage, NEW_CHAT};
 use crate::tooling::{self, ToolCall, ToolConfig, Toolbox, VisibleText};
 use crate::validate::{self, loc, Errors};
 use axum::body::{Body, Bytes};
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{DefaultBodyLimit, Path as UrlPath, State};
 use axum::http::{header, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use ivonar_engine::clock::BASE_SYSTEM;
+use ivonar_engine::documents::{self, Reading};
 use ivonar_engine::{ChatMessage, Settings};
 use serde_json::{json, Map, Value};
 use std::convert::Infallible;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -27,6 +29,13 @@ use tokio_stream::StreamExt;
 pub const LOGO_PATH: &str = "/assets/ivonar-logo.png";
 pub const NO_MODEL: &str = "No model is installed yet. Open the chat page and click Download, or run 'ivonar pull'.";
 pub const UNBOUNDED_CONTEXT: usize = 1 << 20;
+pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+pub const EXCERPT_CHARS: usize = 100_000;
+pub const CPU_EXCERPT_CHARS: usize = 16_000;
+pub const LEAST_FILE_CHARS: usize = 2_000;
+pub const CHARS_PER_TOKEN: usize = 5;
+pub const TRANSLATION_TOKENS: usize = 100;
+const LOCAL_NAMES: [&str; 8] = [".localhost", ".local", ".lan", ".home", ".internal", ".home.arpa", ".fritz.box", ".speedport.ip"];
 pub const INDEX_HTML: &str = include_str!("../web/index.html");
 pub const LOGO_PNG: &[u8] = include_bytes!("../web/assets/ivonar-logo.png");
 
@@ -83,6 +92,7 @@ pub struct AppConfig {
     pub pull: Option<Arc<PullJob>>,
     pub tools: Option<ToolConfig>,
     pub warm: bool,
+    pub hosts: Vec<String>,
 }
 
 pub struct App {
@@ -132,7 +142,8 @@ pub fn create_app(config: AppConfig) -> Router {
     router
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
-        .layer(axum::middleware::from_fn(same_origin))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(axum::middleware::from_fn_with_state(Arc::new(config.hosts), trusted))
         .with_state(app)
 }
 
@@ -273,6 +284,51 @@ impl App {
         self.store.as_ref().expect("chat routes exist only with a store")
     }
 
+    fn translated(&self, current: &Arc<dyn Backend>, question: &str, language: &str, system: Option<&str>, toolbox: Option<&Toolbox>) -> Option<String> {
+        let request = format!("Translate this question into {language}. Reply only with the translation.\n\n{question}");
+        let messages = self.with_system(vec![ChatMessage { role: "user".into(), content: request }], system);
+        let settings = Settings { max_tokens: TRANSLATION_TOKENS, top_k: 1, ..current.defaults() };
+        let toolbox = toolbox.map(|toolbox| Toolbox { max_rounds: 0, ..toolbox.clone() });
+        current.aside(&messages, &settings, toolbox.as_ref()).ok().filter(|text| !text.trim().is_empty())
+    }
+
+    fn started(&self, current: Arc<dyn Backend>, chat_id: String, mut stored: Vec<StoredMessage>, turn: &Turn) -> Result<Started, ApiError> {
+        let info = current.info();
+        let settings = checked_settings(&turn.numbers, &current.defaults()).map_err(|message| ApiError::new(400, message))?;
+        let settings = settings.validated(info.context_tokens).map_err(|error| ApiError::new(400, failure_text(&error)))?;
+        let latest = stored.len() - 1;
+        let question = documents::question(&stored[latest].content).to_string();
+        let attached = stored.iter().any(|m| m.role == "user" && !documents::attachments(&m.content).0.is_empty());
+        let mut toolbox = self.chat_toolbox();
+        if let Some(toolbox) = toolbox.as_mut().filter(|_| attached && !documents::tools_may_help(&question)) {
+            toolbox.max_rounds = 0;
+        }
+        let total: usize = stored.iter().map(|m| m.content.len()).sum();
+        let mut most = match info.device.as_str() {
+            _ if turn.whole && total <= info.context_tokens.saturating_mul(CHARS_PER_TOKEN) => total,
+            "cpu" if !turn.whole => CPU_EXCERPT_CHARS,
+            _ => EXCERPT_CHARS,
+        };
+        loop {
+            let turns: Vec<documents::Turn> = stored.iter().map(|m| documents::Turn { role: &m.role, content: &m.content, search: m.search.as_deref() }).collect();
+            let prompted = documents::prompted(&turns, turn.whole, most);
+            if let Some(language) = prompted.foreign {
+                let translated = self.translated(&current, &question, language, turn.system.as_deref(), toolbox.as_ref());
+                stored[latest].search = Some(translated.unwrap_or_else(|| question.clone()));
+                continue;
+            }
+            let history = self.with_system(prompted.messages, turn.system.as_deref());
+            match current.fit(&history, &settings, toolbox.as_ref()) {
+                Ok(()) => {
+                    let search = stored.swap_remove(latest).search;
+                    return Ok(Started { store: self.store().clone(), current, chat_id, messages: history, settings, toolbox, reading: prompted.reading, search, replaces: false });
+                }
+                Err(_) if attached && most > LEAST_FILE_CHARS => most = (most.min(total) / 4 * 3).clamp(LEAST_FILE_CHARS, EXCERPT_CHARS),
+                Err(error) => return Err(ApiError::new(400, failure_text(&error))),
+            }
+        }
+    }
+
     fn chat_or_404(&self, chat_id: &str) -> Result<crate::store::Chat, ApiError> {
         self.store().get(chat_id).map_err(|error| if is_unknown(&error) { ApiError::new(404, "unknown chat") } else { ApiError::new(500, failure_text(&error)) })
     }
@@ -295,15 +351,30 @@ fn host_of(value: &str) -> &str {
     rest.split('/').next().unwrap_or(rest)
 }
 
-async fn same_origin(request: Request<Body>, next: Next) -> Response {
+fn is_local_name(host: &str, allowed: &[String]) -> bool {
+    let name = match host.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+        Some((address, _)) => address,
+        None => host.split(':').next().unwrap_or(host),
+    };
+    let name = name.trim_end_matches('.').to_lowercase();
+    name.parse::<IpAddr>().is_ok() || !name.contains('.') || LOCAL_NAMES.iter().any(|ending| name.ends_with(ending)) || allowed.iter().any(|known| known.eq_ignore_ascii_case(&name))
+}
+
+async fn trusted(State(allowed): State<Arc<Vec<String>>>, request: Request<Body>, next: Next) -> Response {
+    let headers = request.headers();
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    if let Some(name) = host.filter(|host| !is_local_name(host, &allowed)) {
+        let name = name.split(':').next().unwrap_or(name);
+        return ApiError::new(403, format!("requests for {name} are not accepted; start Ivonar with --allow-host {name} to use this name")).into_response();
+    }
     let changes = !matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     if changes {
-        let headers = request.headers();
         let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
         if let Some(origin) = origin {
-            let allowed = host.is_some_and(|host| host_of(origin).eq_ignore_ascii_case(host));
-            if !allowed {
+            let origin = host_of(origin);
+            let name = origin.split(':').next().unwrap_or(origin);
+            let proxied = name.contains('.') && name.parse::<IpAddr>().is_err() && allowed.iter().any(|known| known.eq_ignore_ascii_case(name));
+            if !proxied && !host.is_some_and(|host| origin.eq_ignore_ascii_case(host)) {
                 return ApiError::new(403, "requests from other websites are not accepted").into_response();
             }
         }
@@ -588,13 +659,13 @@ fn stream_chunks(current: Arc<dyn Backend>, tx: UnboundedSender<String>, request
     if tx.send(chunk(json!({"role": "assistant", "content": ""}), None)).is_err() {
         return;
     }
+    let say = |text: &str| if text.is_empty() { !tx.is_closed() } else { tx.send(chunk(json!({"content": text}), None)).is_ok() };
     let outcome = match &toolbox {
-        None => current.stream(&messages, &settings, false, &mut |delta| tx.send(chunk(json!({"content": delta}), None)).is_ok()).map(|result| (result, Vec::new())),
+        None => current.stream(&messages, &settings, false, &mut |delta| say(delta)).map(|result| (result, Vec::new())),
         Some(toolbox) => {
             let mut visible = VisibleText::new();
             let run = current.run(&messages, &settings, Some(toolbox), &mut |event| {
-                let shown = visible_delta(&event, &mut visible, toolbox);
-                shown.is_empty() || tx.send(chunk(json!({"content": shown}), None)).is_ok()
+                say(&visible_delta(&event, &mut visible, toolbox))
             });
             let rest = visible.next_round();
             if !rest.is_empty() && run.is_ok() {
@@ -713,14 +784,16 @@ async fn delete_chat(State(app): State<Shared>, UrlPath(chat_id): UrlPath<String
 
 const REGENERATE_TOP_K: usize = 8;
 
+#[derive(Default)]
 struct Turn {
     system: Option<String>,
     numbers: Numbers,
+    whole: bool,
 }
 
 fn parse_turn(body: Option<&Value>, need_content: bool) -> Result<(Turn, Option<String>), ApiError> {
     let mut errors = Errors::default();
-    let mut turn = Turn { system: None, numbers: Numbers::default() };
+    let mut turn = Turn::default();
     let mut content = None;
     if let Some(body) = body {
         if let Some(map) = validate::object(body, &mut errors) {
@@ -730,6 +803,7 @@ fn parse_turn(body: Option<&Value>, need_content: bool) -> Result<(Turn, Option<
             turn.numbers.max_tokens = validate::integer(map, "max_tokens", loc(&["max_tokens"]), true, &mut errors);
             turn.numbers.repetition_penalty = validate::float(map, "repetition_penalty", loc(&["repetition_penalty"]), true, &mut errors);
             turn.numbers.no_repeat_ngram_size = validate::integer(map, "no_repeat_ngram_size", loc(&["no_repeat_ngram_size"]), true, &mut errors);
+            turn.whole = validate::boolean(map, "whole", loc(&["whole"]), true, &mut errors).unwrap_or(false);
             if need_content {
                 let text = validate::string(map, "content", loc(&["content"]), false, &mut errors);
                 if text.is_none() && !map.contains_key("content") {
@@ -753,13 +827,11 @@ async fn send_message(State(app): State<Shared>, UrlPath(chat_id): UrlPath<Strin
     let started = blocking(move || -> Result<_, ApiError> {
         let chat = app.chat_or_404(&chat_id)?;
         let current = app.require()?;
-        let mut history: Vec<ChatMessage> = chat.messages.iter().map(|m| ChatMessage { role: m.role.clone(), content: m.content.clone() }).collect();
-        history.push(ChatMessage { role: "user".into(), content: content.clone() });
-        let history = app.with_system(history, turn.system.as_deref());
-        let toolbox = app.chat_toolbox();
-        let settings = app.prepared(&current, &history, checked_settings(&turn.numbers, &current.defaults()), toolbox.as_ref())?;
-        app.store().append(&chat_id, "user", &content).map_err(|error| ApiError::new(500, failure_text(&error)))?;
-        Ok((app.store().clone(), current, chat_id, history, settings, toolbox))
+        let mut messages = chat.messages;
+        messages.push(StoredMessage::new("user", &content));
+        let started = app.started(current, chat_id, messages, &turn)?;
+        app.store().add(&started.chat_id, StoredMessage { search: started.search.clone(), ..StoredMessage::new("user", &content) }).map_err(|error| ApiError::new(500, failure_text(&error)))?;
+        Ok(started)
     })
     .await??;
     Ok(stream_answer(started))
@@ -771,27 +843,35 @@ async fn regenerate(State(app): State<Shared>, UrlPath(chat_id): UrlPath<String>
     let started = blocking(move || -> Result<_, ApiError> {
         let chat = app.chat_or_404(&chat_id)?;
         let current = app.require()?;
-        let mut messages: Vec<ChatMessage> = chat.messages.iter().map(|m| ChatMessage { role: m.role.clone(), content: m.content.clone() }).collect();
+        let mut messages = chat.messages;
         while messages.last().map(|m| m.role == "assistant" || m.role == "tool").unwrap_or(false) {
             messages.pop();
         }
         if messages.is_empty() {
             return Err(ApiError::new(409, "there is no message to answer again"));
         }
-        let history = app.with_system(messages, turn.system.as_deref());
-        let toolbox = app.chat_toolbox();
-        let mut settings = app.prepared(&current, &history, checked_settings(&turn.numbers, &current.defaults()), toolbox.as_ref())?;
-        if settings.top_k == 1 {
-            settings.top_k = REGENERATE_TOP_K;
+        let mut started = app.started(current, chat_id, messages, &turn)?;
+        if started.settings.top_k == 1 && !turn.whole {
+            started.settings.top_k = REGENERATE_TOP_K;
         }
-        app.store().drop_answer(&chat_id).map_err(|error| ApiError::new(500, failure_text(&error)))?;
-        Ok((app.store().clone(), current, chat_id, history, settings, toolbox))
+        started.replaces = true;
+        Ok(started)
     })
     .await??;
     Ok(stream_answer(started))
 }
 
-type Started = (Arc<ChatStore>, Arc<dyn Backend>, String, Vec<ChatMessage>, Settings, Option<Toolbox>);
+struct Started {
+    store: Arc<ChatStore>,
+    current: Arc<dyn Backend>,
+    chat_id: String,
+    messages: Vec<ChatMessage>,
+    settings: Settings,
+    toolbox: Option<Toolbox>,
+    reading: Option<Reading>,
+    search: Option<String>,
+    replaces: bool,
+}
 
 fn stream_answer(started: Started) -> Response {
     let (tx, rx) = unbounded_channel();
@@ -800,7 +880,13 @@ fn stream_answer(started: Started) -> Response {
 }
 
 fn stream_turn(started: Started, tx: UnboundedSender<String>) {
-    let (store, current, chat_id, messages, settings, toolbox) = started;
+    let Started { store, current, chat_id, messages, settings, toolbox, reading, search, mut replaces } = started;
+    let mut save = |role: &str, content: &str| {
+        if std::mem::take(&mut replaces) {
+            let _ = store.drop_answer(&chat_id, search.clone());
+        }
+        let _ = store.append(&chat_id, role, content);
+    };
     let mut pieces: Vec<String> = Vec::new();
     let outcome = current.run(&messages, &settings, toolbox.as_ref(), &mut |event| match event {
         RunEvent::Reading { done, total } => tx.send(sse(&json!({"reading": {"done": done, "total": total}}))).is_ok(),
@@ -810,7 +896,7 @@ fn stream_turn(started: Started, tx: UnboundedSender<String>) {
         }
         RunEvent::ToolCalls { calls, text, pending } => {
             pieces.clear();
-            let _ = store.append(&chat_id, "assistant", &text);
+            save("assistant", &text);
             let ending = match &toolbox {
                 Some(toolbox) if !pending => final_call(&calls, toolbox),
                 _ => None,
@@ -833,13 +919,13 @@ fn stream_turn(started: Started, tx: UnboundedSender<String>) {
             open
         }
         RunEvent::ToolResult { call, content } => {
-            let _ = store.append(&chat_id, "tool", &content);
+            save("tool", &content);
             tx.send(sse(&json!({"tool_result": {"id": call.id, "name": call.name, "content": content}}))).is_ok()
         }
     });
     let answer = literal_reasoning_delimiters(&pieces.concat());
     if !answer.trim().is_empty() {
-        let _ = store.append(&chat_id, "assistant", &answer);
+        save("assistant", &answer);
     }
     let run = match outcome {
         Ok(run) => run,
@@ -861,5 +947,11 @@ fn stream_turn(started: Started, tx: UnboundedSender<String>) {
         "first_token_seconds": rounded(result.first_token_seconds, 3),
         "decode_tokens_per_second": rounded(decode_tokens_per_second(result), 1),
         "rounds": run.rounds,
+        "read": reading.map(|reading| match reading {
+            Reading::Everything => "everything",
+            Reading::Excerpt => "excerpt",
+            Reading::Passages => "passages",
+            Reading::Nothing => "nothing",
+        }),
     })));
 }

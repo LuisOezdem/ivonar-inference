@@ -8,10 +8,14 @@ build = "build.rs"
 [dependencies]
 anyhow.workspace = true
 half.workspace = true
+flate2.workspace = true
 ivonar-model = { path = "../ivonar-model" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[build-dependencies]
+flate2.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

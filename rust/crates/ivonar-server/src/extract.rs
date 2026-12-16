@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 pub const MAX_BYTES: usize = 20 * 1024 * 1024;
-pub const MAX_CHARS: usize = 200_000;
+pub const MAX_CHARS: usize = 1_000_000;
 const MAX_NAME_CHARS: usize = 120;
 const MAX_UNPACKED: usize = 32 * 1024 * 1024;
 const MAX_OPERATIONS: usize = 20_000_000;

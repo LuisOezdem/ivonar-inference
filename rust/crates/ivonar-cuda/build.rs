@@ -2,15 +2,17 @@
 #[path = "src/plan.rs"]
 mod plan;
 
+use flate2::{write::ZlibEncoder, Compression};
 use plan::{define_key, plan, Shape};
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const MODES: [&str; 3] = ["latent8", "latent", "full"];
-const TARGETS: [(u32, Option<usize>); 4] = [(90, Some(232448)), (80, Some(166912)), (80, Some(101376)), (61, None)];
+const TARGETS: [(u32, bool); 2] = [(80, true), (61, false)];
 
 fn shapes() -> Vec<(&'static str, Shape)> {
     vec![
@@ -98,6 +100,7 @@ fn main() {
     let mut entries: Vec<(u32, String, PathBuf)> = Vec::new();
     let mut version = String::new();
     if let Some(dir) = prebuilt {
+        println!("cargo:rerun-if-changed={}", dir.display());
         let index = fs::read_to_string(dir.join("index.tsv")).expect("IVONAR_PTX_DIR has an index.tsv");
         let mut lines = index.lines();
         version = lines.next().unwrap_or("").to_string();
@@ -121,11 +124,11 @@ fn main() {
         let mut seen = BTreeSet::new();
         for (_, shape) in shapes() {
             for mode in MODES {
-                for (arch, limit) in TARGETS {
+                for (arch, tensor) in TARGETS {
                     if archs.as_ref().is_some_and(|set| !set.contains(&arch)) {
                         continue;
                     }
-                    let Ok(planned) = plan(&shape, mode, limit) else { continue };
+                    let Ok(planned) = plan(&shape, mode, tensor) else { continue };
                     let key = define_key(&planned.defines);
                     if seen.insert((arch, key)) {
                         jobs.push((arch, planned.defines));
@@ -188,12 +191,26 @@ fn main() {
     } else {
         println!("cargo:warning=nvcc was not found (set IVONAR_NVCC), the CUDA backend is built without kernels");
     }
+    let packed: Vec<_> = entries
+        .iter()
+        .map(|(_, _, path)| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let target = path.with_extension("z");
+                let mut packer = ZlibEncoder::new(Vec::new(), Compression::default());
+                packer.write_all(&fs::read(&path).expect("read a PTX file")).expect("pack a PTX file");
+                fs::write(&target, packer.finish().expect("pack a PTX file")).expect("write a packed PTX file");
+                target
+            })
+        })
+        .collect();
     let mut code = String::new();
     code.push_str(&format!("pub static NVCC_VERSION: &str = \"{}\";\n", escape(&version)));
     code.push_str("pub static VARIANTS: &[crate::plan::Variant] = &[\n");
-    for (arch, key, path) in &entries {
+    for ((arch, key, _), handle) in entries.iter().zip(packed) {
+        let path = handle.join().expect("packing thread");
         code.push_str(&format!(
-            "    crate::plan::Variant {{ arch: {arch}, defines: \"{}\", ptx: include_str!(\"{}\") }},\n",
+            "    crate::plan::Variant {{ arch: {arch}, defines: \"{}\", ptx: include_bytes!(\"{}\") }},\n",
             escape(key),
             escape(&path.display().to_string())
         ));

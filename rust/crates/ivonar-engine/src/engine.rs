@@ -1,4 +1,4 @@
-use crate::clock::{fill_date, Moment};
+use crate::clock::{fill_date, Moment, Now};
 use crate::generate::{ReplayGuard, Rng, StopCut, ToolCut};
 use crate::stream::{stream_text, StreamEvent, StreamOptions};
 use anyhow::{bail, Result};
@@ -95,7 +95,7 @@ pub struct Engine {
     pub defaults: Settings,
     pub seed: Option<u64>,
     pub speculative: bool,
-    pub gpu_session: std::sync::Mutex<Option<ivonar_cuda::CudaSession>>,
+    pub gpu_session: std::sync::Mutex<Option<crate::stream::GpuCache>>,
     pub prompt_cache: std::sync::Mutex<Option<crate::stream::PromptCache>>,
     pub base_cache: std::sync::Mutex<Option<crate::stream::PromptCache>>,
     pub clock_anchor: std::sync::Mutex<Option<i64>>,
@@ -152,10 +152,7 @@ impl Engine {
     }
 
     pub fn prompt_moment(&self) -> Moment {
-        let seconds = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let seconds = Now::read().local_seconds();
         let mut anchor = self.clock_anchor.lock().unwrap_or_else(|p| p.into_inner());
         let keep = anchor.filter(|start| seconds - start < 3600 && start.div_euclid(86_400) == seconds.div_euclid(86_400));
         let chosen = keep.unwrap_or(seconds);
@@ -313,12 +310,9 @@ impl Engine {
         let mut stop_cut = StopCut::new(stops);
         let mut stopped = false;
         let mut replayed = false;
-        let mut first = result.first_token_seconds;
-        let mut send = |out: Vec<String>, pieces: &mut Vec<String>, on_event: &mut dyn FnMut(StreamEvent) -> bool| -> bool {
+        let mut first = None;
+        let send = |out: Vec<String>, pieces: &mut Vec<String>, on_event: &mut dyn FnMut(StreamEvent) -> bool| -> bool {
             for item in out {
-                if pieces.is_empty() {
-                    first = started.elapsed().as_secs_f64();
-                }
                 let keep = on_event(StreamEvent::Text(&item));
                 pieces.push(item);
                 if !keep {
@@ -360,7 +354,10 @@ impl Engine {
         let rng = self.seed.map(Rng::seeded).unwrap_or_else(Rng::from_time);
         stream_text(&self.model, &self.tokenizer, options, rng, self.seed, self.speculative, &self.gpu_session, &self.prompt_cache, Some((&self.base_cache, base_tokens)), &mut |event| {
             let keep = match event {
-                StreamEvent::Text(delta) => route(delta, &mut pieces, on_event),
+                StreamEvent::Text(delta) => {
+                    first.get_or_insert_with(|| started.elapsed().as_secs_f64());
+                    route(delta, &mut pieces, on_event)
+                }
                 reading => on_event(reading),
             };
             if !keep {
@@ -402,10 +399,19 @@ impl Engine {
         if replayed {
             return Ok(true);
         }
-        result.first_token_seconds = first;
+        result.first_token_seconds = first.unwrap_or_default();
         result.text = pieces.concat();
         result.stop_hit = if tool_cut.hit { Some(crate::generate::TOOL_CLOSE.to_string()) } else { stop_cut.hit.clone() };
         Ok(false)
+    }
+
+    pub fn forget(&self) {
+        if let Some(cache) = self.gpu_session.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+            cache.forget();
+        }
+        for cache in [&self.prompt_cache, &self.base_cache] {
+            *cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
     }
 
     pub fn complete(&self, messages: &[ChatMessage], settings: &Settings) -> Result<GenerationResult> {

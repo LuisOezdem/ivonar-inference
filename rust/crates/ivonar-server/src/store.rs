@@ -1,3 +1,4 @@
+use ivonar_engine::documents::{attachments, question};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -10,11 +11,13 @@ pub const NEW_CHAT: &str = "New chat";
 pub struct StoredMessage {
     pub role: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
 }
 
 impl StoredMessage {
     pub fn new(role: &str, content: &str) -> Self {
-        Self { role: role.to_string(), content: content.to_string() }
+        Self { role: role.to_string(), content: content.to_string(), search: None }
     }
 }
 
@@ -88,6 +91,12 @@ fn text(value: &Value) -> String {
     }
 }
 
+fn title_of(content: &str) -> String {
+    let typed = question(content);
+    let first = if typed.is_empty() { attachments(content).0.first().map_or("", |file| file.name) } else { typed.lines().next().unwrap_or("") };
+    first.chars().take(48).collect()
+}
+
 impl ChatStore {
     pub fn new(root: impl AsRef<Path>) -> std::io::Result<Self> {
         let root = root.as_ref().to_path_buf();
@@ -120,7 +129,7 @@ impl ChatStore {
             for item in items {
                 let role = item.get("role").ok_or_else(|| anyhow::anyhow!("a stored message has no role"))?;
                 let content = item.get("content").ok_or_else(|| anyhow::anyhow!("a stored message has no content"))?;
-                messages.push(StoredMessage { role: text(role), content: text(content) });
+                messages.push(StoredMessage { role: text(role), content: text(content), search: item.get("search").and_then(Value::as_str).map(str::to_string) });
             }
         }
         Ok(Chat {
@@ -189,23 +198,29 @@ impl ChatStore {
     }
 
     pub fn append(&self, chat_id: &str, role: &str, content: &str) -> anyhow::Result<Chat> {
+        self.add(chat_id, StoredMessage::new(role, content))
+    }
+
+    pub fn add(&self, chat_id: &str, message: StoredMessage) -> anyhow::Result<Chat> {
         let mut last = self.state.lock().unwrap();
         let mut chat = self.read(chat_id)?;
-        chat.messages.push(StoredMessage::new(role, content));
-        if chat.title == NEW_CHAT && role == "user" && !content.trim().is_empty() {
-            let first = content.trim().lines().next().unwrap_or("");
-            chat.title = first.chars().take(48).collect();
+        if chat.title == NEW_CHAT && message.role == "user" && !message.content.trim().is_empty() {
+            chat.title = title_of(&message.content);
         }
+        chat.messages.push(message);
         chat.updated = Self::now(&mut last);
         self.write(&chat)?;
         Ok(chat)
     }
 
-    pub fn drop_answer(&self, chat_id: &str) -> anyhow::Result<Chat> {
+    pub fn drop_answer(&self, chat_id: &str, search: Option<String>) -> anyhow::Result<Chat> {
         let mut last = self.state.lock().unwrap();
         let mut chat = self.read(chat_id)?;
         while chat.messages.last().map(|m| m.role == "assistant" || m.role == "tool").unwrap_or(false) {
             chat.messages.pop();
+        }
+        if let Some(last) = chat.messages.last_mut() {
+            last.search = search;
         }
         chat.updated = Self::now(&mut last);
         self.write(&chat)?;
@@ -255,12 +270,22 @@ mod tests {
         let listed = store.list().unwrap();
         assert_eq!(listed[0]["id"], first.id.as_str());
         assert_eq!(listed[0]["messages"], 2);
+        store.drop_answer(&first.id, Some("Wo ist Paris?".into())).unwrap();
+        assert_eq!(store.get(&first.id).unwrap().messages, [StoredMessage { search: Some("Wo ist Paris?".into()), ..StoredMessage::new("user", "Where is Paris?\nsecond line") }]);
         store.rename(&first.id, "  Paris  ").unwrap();
         assert_eq!(store.get(&first.id).unwrap().title, "Paris");
         store.delete(&second.id).unwrap();
         let ids: Vec<Value> = store.list().unwrap().iter().map(|item| item["id"].clone()).collect();
         assert_eq!(ids, vec![Value::from(first.id.clone())]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_chat_about_a_file_is_named_after_the_question() {
+        let file = "[File: handbook.pdf]\ntext\n[End of file]\n\n";
+        assert_eq!(title_of(&format!("{file}Where is the key?\nThanks")), "Where is the key?");
+        assert_eq!(title_of(file), "handbook.pdf");
+        assert_eq!(title_of("  Hello\nthere "), "Hello");
     }
 
     #[test]

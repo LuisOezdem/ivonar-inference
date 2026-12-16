@@ -965,3 +965,116 @@ async fn a_closed_stream_stops_the_reading_and_stores_no_answer() {
     assert_eq!(post(&router, &format!("/api/chats/{chat_id}/messages"), json!({"content": "And Berlin?"})).await.events().last().unwrap()["done"], true);
     assert_eq!(roles(get(&router, &format!("/api/chats/{chat_id}")).await.json()), ["user", "assistant", "user", "assistant"]);
 }
+
+#[tokio::test]
+async fn a_dropped_api_stream_stops_the_reading() {
+    let _env = Isolated::new();
+    let fake = Arc::new(FakeEngine::new("ivonar-mini", 4096, Settings { max_tokens: 32, ..Settings::default() }, Script::Words));
+    fake.set_pace(Some((1, Duration::from_millis(10))));
+    let router = app_with(fake.clone(), None, None, Some(tooling::config(true, true, 5)));
+    for (count, extra) in [(1, json!({})), (2, json!({"builtin_tools": ["calculator"]}))] {
+        let mut body = json!({"messages": [{"role": "user", "content": "word ".repeat(600)}], "stream": true});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let request = Request::builder().method("POST").uri("/v1/chat/completions").header("content-type", "application/json").body(Body::from(serde_json::to_vec(&body).unwrap())).unwrap();
+        let mut body = router.clone().oneshot(request).await.unwrap().into_body();
+        assert!(body.frame().await.unwrap().is_ok());
+        drop(body);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fake.unread().len() < count {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(fake.unread()[count - 1] > 0);
+    }
+}
+
+#[tokio::test]
+async fn only_local_and_allowed_names_are_served() {
+    let env = Isolated::new();
+    let router = create_app(AppConfig {
+        engine: Some(engine() as Arc<dyn Backend>),
+        store: Some(Arc::new(ChatStore::new(env.path("chats")).unwrap())),
+        hosts: vec!["127.0.0.1".into(), "chat.example.com".into()],
+        ..Default::default()
+    });
+    let ask = async |method: &str, host: &str| {
+        let request = Request::builder().method(method).uri("/api/chats").header("host", host).body(Body::empty()).unwrap();
+        router.clone().oneshot(request).await.unwrap().status()
+    };
+    for host in ["127.0.0.1:8000", "localhost:8000", "[::1]:8000", "192.168.178.20", "my-pc:8000", "My-PC.local.", "my-pc.fritz.box:8000", "Chat.Example.com"] {
+        assert_eq!((ask("GET", host).await, ask("POST", host).await), (StatusCode::OK, StatusCode::CREATED), "{host}");
+    }
+    let from = async |origin: &str| {
+        let request = Request::builder().method("POST").uri("/api/chats").header("host", "127.0.0.1:8000").header("origin", origin).body(Body::empty()).unwrap();
+        router.clone().oneshot(request).await.unwrap().status()
+    };
+    assert_eq!(from("https://chat.example.com").await, StatusCode::CREATED);
+    for origin in ["https://example.com", "http://127.0.0.1:9000", "https://chat.example.com.evil.com", "null"] {
+        assert_eq!(from(origin).await, StatusCode::FORBIDDEN, "{origin}");
+    }
+    for host in ["example.com", "example.com:8000", "localhost.example.com:8000", "127.0.0.1.example.com", "fritz.box.example.com"] {
+        assert_eq!((ask("GET", host).await, ask("POST", host).await), (StatusCode::FORBIDDEN, StatusCode::FORBIDDEN), "{host}");
+    }
+}
+
+fn handbook() -> String {
+    let mut parts: Vec<String> = (0..80).map(|index| format!("Section {index} describes the general safety rules and how machines are cleaned after use.")).collect();
+    parts[30] = "All employees receive 28 days of paid vacation per year.".into();
+    format!("[File: handbook.pdf]\n{}\n[End of file]\n\n", parts.join("\n\n"))
+}
+
+#[tokio::test]
+async fn a_question_about_a_file_is_answered_from_passages_or_the_whole_file() {
+    let env = Isolated::new();
+    let fake = scripted(&["28 days.", "Still 28 days."]);
+    let router = app_with(fake.clone(), None, Some(env.path("chats")), Some(tooling::config(true, true, 5)));
+    let chat_id = post(&router, "/api/chats", json!({})).await.json()["id"].as_str().unwrap().to_string();
+    let content = format!("{}How many vacation days do employees get?", handbook());
+    let events = post(&router, &format!("/api/chats/{chat_id}/messages"), json!({"content": content})).await.events();
+    assert_eq!(events.last().unwrap()["read"], "passages");
+    assert!(fake.last().prompt.contains("28 days of paid vacation") && !fake.last().prompt.contains("Section 70"));
+    let chat = get(&router, &format!("/api/chats/{chat_id}")).await.json();
+    assert_eq!((&chat["messages"][0]["content"], &chat["title"]), (&json!(content), &json!("How many vacation days do employees get?")));
+    let events = post(&router, &format!("/api/chats/{chat_id}/regenerate"), json!({"whole": true})).await.events();
+    assert_eq!(events.last().unwrap()["read"], "everything");
+    assert!(fake.last().prompt.contains("Section 70"));
+    assert_eq!(get(&router, &format!("/api/chats/{chat_id}")).await.json()["messages"][1]["content"], "Still 28 days.");
+}
+
+#[tokio::test]
+async fn a_question_in_another_language_is_translated_for_the_search() {
+    let env = Isolated::new();
+    let fake = scripted(&["How many vacation days do employees get?", "28 Tage.", "Es sind 28 Tage."]);
+    let router = app_with(fake.clone(), None, Some(env.path("chats")), Some(tooling::config(true, true, 5)));
+    let chat_id = post(&router, "/api/chats", json!({})).await.json()["id"].as_str().unwrap().to_string();
+    let question = "Wie viele Tage Urlaub gibt es im Jahr?";
+    let events = post(&router, &format!("/api/chats/{chat_id}/messages"), json!({"content": format!("{}{question}", handbook())})).await.events();
+    assert_eq!((&events[0]["delta"], &events.last().unwrap()["read"]), (&json!("28 Ta"), &json!("passages")));
+    assert!(fake.prompts()[0].contains(&format!("Translate this question into English. Reply only with the translation.\n\n{question}")));
+    assert!(fake.last().prompt.contains("28 days of paid vacation") && fake.last().prompt.contains(question));
+    post(&router, &format!("/api/chats/{chat_id}/regenerate"), json!({})).await;
+    assert_eq!(fake.prompts().len(), 3);
+    assert_eq!(get(&router, &format!("/api/chats/{chat_id}")).await.json()["messages"][1]["content"], "Es sind 28 Tage.");
+}
+
+#[tokio::test]
+async fn an_answer_stays_until_a_new_one_begins() {
+    let env = Isolated::new();
+    let fake = Arc::new(FakeEngine::new("ivonar-mini", 4096, Settings { max_tokens: 32, ..Settings::default() }, Script::Words));
+    let router = app_with(fake.clone(), None, Some(env.path("chats")), None);
+    let chat_id = post(&router, "/api/chats", json!({})).await.json()["id"].as_str().unwrap().to_string();
+    post(&router, &format!("/api/chats/{chat_id}/messages"), json!({"content": "word ".repeat(600)})).await;
+    let read = fake.unread().len();
+    fake.set_pace(Some((1, Duration::from_millis(10))));
+    let request = Request::builder().method("POST").uri(format!("/api/chats/{chat_id}/regenerate")).body(Body::empty()).unwrap();
+    let mut body = router.clone().oneshot(request).await.unwrap().into_body();
+    assert!(body.frame().await.unwrap().is_ok());
+    drop(body);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fake.unread().len() == read {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let messages = get(&router, &format!("/api/chats/{chat_id}")).await.json()["messages"].clone();
+    assert_eq!((messages.as_array().unwrap().len(), &messages[1]["content"]), (2, &json!(ANSWER)));
+}

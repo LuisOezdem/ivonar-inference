@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -15,9 +15,8 @@ impl<T> std::ops::Deref for Padded<T> {
 }
 
 struct Shared {
-    epoch: Padded<AtomicUsize>,
+    gate: Padded<AtomicU64>,
     current: Padded<AtomicPtr<()>>,
-    remaining: Padded<AtomicUsize>,
     sleepers: Padded<AtomicUsize>,
     lock: Mutex<()>,
     wake: Condvar,
@@ -30,6 +29,8 @@ pub struct Pool {
     busy: Mutex<()>,
 }
 
+const EPOCH: u32 = 16;
+const OPEN: u64 = 1 << 15;
 const SPIN: Duration = Duration::from_micros(200);
 const YIELD: Duration = Duration::from_millis(5);
 
@@ -37,11 +38,49 @@ struct JobBox {
     job: &'static Job,
 }
 
-fn wait_for_epoch(shared: &Shared, seen: usize) -> Option<usize> {
+impl Shared {
+    fn epoch(&self, order: Ordering) -> u64 {
+        self.gate.load(order) >> EPOCH
+    }
+
+    fn enter(&self, epoch: u64) -> bool {
+        let mut gate = self.gate.load(Ordering::Acquire);
+        while gate >> EPOCH == epoch && gate & OPEN != 0 {
+            match self.gate.compare_exchange_weak(gate, gate + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(now) => gate = now,
+            }
+        }
+        false
+    }
+
+    fn leave(&self) {
+        self.gate.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn occupied(&self) -> bool {
+        self.gate.load(Ordering::Acquire) & (OPEN - 1) != 0
+    }
+}
+
+fn wait_while(waiting: impl Fn() -> bool) {
+    let started = Instant::now();
+    let mut spins = 0u32;
+    while waiting() {
+        spins = spins.wrapping_add(1);
+        if spins % 128 == 0 && started.elapsed() > SPIN {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+fn wait_for_epoch(shared: &Shared, seen: u64) -> Option<u64> {
     let started = Instant::now();
     let mut spins = 0u32;
     loop {
-        let epoch = shared.epoch.load(Ordering::Acquire);
+        let epoch = shared.epoch(Ordering::Acquire);
         if epoch != seen {
             return Some(epoch);
         }
@@ -61,7 +100,7 @@ fn wait_for_epoch(shared: &Shared, seen: usize) -> Option<usize> {
         } else {
             let guard = shared.lock.lock().unwrap();
             shared.sleepers.fetch_add(1, Ordering::SeqCst);
-            if shared.epoch.load(Ordering::SeqCst) == seen && !shared.stop.load(Ordering::Acquire) {
+            if shared.epoch(Ordering::SeqCst) == seen && !shared.stop.load(Ordering::Acquire) {
                 let _unused = shared.wake.wait_timeout(guard, Duration::from_millis(200)).unwrap();
             }
             shared.sleepers.fetch_sub(1, Ordering::AcqRel);
@@ -70,22 +109,23 @@ fn wait_for_epoch(shared: &Shared, seen: usize) -> Option<usize> {
 }
 
 fn worker(shared: Arc<Shared>, index: usize, count: usize) {
-    let mut seen = 0usize;
+    let mut seen = 0;
     while let Some(epoch) = wait_for_epoch(&shared, seen) {
         seen = epoch;
-        let pointer = shared.current.load(Ordering::Acquire) as *const JobBox;
-        let job = unsafe { (*pointer).job };
-        job(index, count);
-        shared.remaining.fetch_sub(1, Ordering::AcqRel);
+        if shared.enter(epoch) {
+            let pointer = shared.current.load(Ordering::Acquire) as *const JobBox;
+            let job = unsafe { (*pointer).job };
+            job(index, count);
+            shared.leave();
+        }
     }
 }
 
 impl Pool {
     fn new(threads: usize) -> Self {
         let shared = Arc::new(Shared {
-            epoch: Padded(AtomicUsize::new(0)),
+            gate: Padded(AtomicU64::new(0)),
             current: Padded(AtomicPtr::new(std::ptr::null_mut())),
-            remaining: Padded(AtomicUsize::new(0)),
             sleepers: Padded(AtomicUsize::new(0)),
             lock: Mutex::new(()),
             wake: Condvar::new(),
@@ -107,36 +147,35 @@ impl Pool {
     }
 
     pub fn run<F: Fn(usize, usize) + Sync>(&self, job: F) {
+        let finished = AtomicUsize::new(0);
+        let counted = |index: usize, count: usize| {
+            job(index, count);
+            finished.fetch_add(1, Ordering::AcqRel);
+        };
+        self.region(&counted, || finished.load(Ordering::Acquire) <= self.workers);
+    }
+
+    fn region(&self, job: &(dyn Fn(usize, usize) + Sync + '_), unfinished: impl Fn() -> bool) {
         let count = self.workers + 1;
         if self.workers == 0 {
             job(0, 1);
             return;
         }
         let _guard = self.busy.lock().unwrap();
-        let reference: &(dyn Fn(usize, usize) + Sync + '_) = &job;
-        let erased: &'static Job = unsafe {
-            std::mem::transmute::<&(dyn Fn(usize, usize) + Sync + '_), &'static Job>(reference)
-        };
+        let erased: &'static Job = unsafe { std::mem::transmute::<&(dyn Fn(usize, usize) + Sync + '_), &'static Job>(job) };
         let boxed = JobBox { job: erased };
         let shared = &self.shared;
         shared.current.store(&boxed as *const JobBox as *mut (), Ordering::Release);
-        shared.remaining.store(self.workers, Ordering::Release);
-        shared.epoch.fetch_add(1, Ordering::SeqCst);
+        let epoch = shared.epoch(Ordering::Relaxed) + 1;
+        shared.gate.store(epoch << EPOCH | OPEN, Ordering::SeqCst);
         if shared.sleepers.load(Ordering::SeqCst) > 0 {
             let _lock = shared.lock.lock().unwrap();
             shared.wake.notify_all();
         }
         job(0, count);
-        let started = Instant::now();
-        let mut spins = 0u32;
-        while shared.remaining.load(Ordering::Acquire) != 0 {
-            spins = spins.wrapping_add(1);
-            if spins % 128 == 0 && started.elapsed() > SPIN {
-                std::thread::yield_now();
-            } else {
-                std::hint::spin_loop();
-            }
-        }
+        wait_while(unfinished);
+        shared.gate.fetch_and(!OPEN, Ordering::AcqRel);
+        wait_while(|| shared.occupied());
     }
 
     pub fn split(total: usize, index: usize, count: usize) -> std::ops::Range<usize> {
@@ -159,7 +198,7 @@ impl Pool {
             return;
         }
         let cursors: Vec<Padded<AtomicUsize>> = (0..count).map(|index| Padded(AtomicUsize::new(Pool::split(total, index, count).start))).collect();
-        self.run(|index, _| {
+        let share = |index: usize, _: usize| {
             if index >= count {
                 return;
             }
@@ -178,7 +217,8 @@ impl Pool {
                     body(item);
                 }
             }
-        });
+        };
+        self.region(&share, || false);
     }
 }
 
@@ -371,6 +411,34 @@ mod tests {
             });
             assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1), "total {total}");
         }
+    }
+
+    #[test]
+    fn every_thread_of_a_run_takes_part_exactly_once() {
+        let pool = Pool::new(4);
+        for _ in 0..2_000 {
+            let hits: Vec<AtomicUsize> = (0..4).map(|_| AtomicUsize::new(0)).collect();
+            pool.run(|index, count| {
+                assert_eq!(count, 4);
+                hits[index].fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
+            let sum = AtomicUsize::new(0);
+            pool.steal(9, |item| {
+                sum.fetch_add(item + 1, Ordering::Relaxed);
+            });
+            assert_eq!(sum.load(Ordering::Relaxed), 45);
+        }
+    }
+
+    #[test]
+    fn a_region_does_not_wait_for_threads_that_never_came() {
+        let pool = Pool::new(3);
+        let gate = &pool.shared.gate;
+        pool.steal(64, |_| std::hint::spin_loop());
+        assert_eq!(gate.load(Ordering::Acquire) & (2 * OPEN - 1), 0);
+        let epoch = pool.shared.epoch(Ordering::Acquire);
+        assert!(!pool.shared.enter(epoch) && !pool.shared.enter(epoch + 1));
     }
 
     #[test]
